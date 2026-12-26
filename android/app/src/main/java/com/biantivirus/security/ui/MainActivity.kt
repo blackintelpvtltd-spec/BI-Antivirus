@@ -48,6 +48,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 enum class CurrentScreen {
+    SPLASH,
     ONBOARDING,
     DASHBOARD,
     SCANNER,
@@ -368,9 +369,9 @@ class MainActivity : FragmentActivity() {
         // Initial security health score calculation
         refreshSecurityScore()
 
-        // Show onboarding if not yet completed
+        // Show branded Splash -> 7-page Onboarding if first run not yet completed
         if (!app.preferencesManager.isFirstRunCompleted) {
-            currentScreen = CurrentScreen.ONBOARDING
+            currentScreen = CurrentScreen.SPLASH
         }
 
         setContent {
@@ -389,6 +390,13 @@ class MainActivity : FragmentActivity() {
                     label = "screenTransition"
                 ) { activeScreen ->
                     when (activeScreen) {
+                    CurrentScreen.SPLASH -> com.biantivirus.security.ui.screens.SplashScreen(
+                        animationsEnabled = uiAnimationsEnabled,
+                        onContinue = {
+                            currentScreen = CurrentScreen.ONBOARDING
+                        }
+                    )
+
                     CurrentScreen.ONBOARDING -> OnboardingScreen(
                         onActivateProtection = {
                             app.preferencesManager.isFirstRunCompleted = true
@@ -555,8 +563,14 @@ class MainActivity : FragmentActivity() {
                             isAuditing = isPrivacyAuditing,
                             onRefreshAudit = { runPrivacyAudit() },
                             onManageApp = { pkg ->
-                                val intent = app.privacyAuditor.createAppDetailsIntent(pkg)
-                                startActivity(intent)
+                                try {
+                                    startActivity(app.privacyAuditor.createAppDetailsIntent(pkg))
+                                } catch (e: Exception) {
+                                    try {
+                                        startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS))
+                                    } catch (_: Exception) {}
+                                    Toast.makeText(this, "Cannot open App Settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                }
                             },
                             onBackClick = { navigateBack() },
                             recommendations = app.privacyAuditor.auditSecurityRecommendations(
@@ -668,12 +682,17 @@ class MainActivity : FragmentActivity() {
                             if (newPin != null) {
                                 if (appLockManager.setPin(newPin)) {
                                     appLockEnabled = true
-                                    Toast.makeText(this, "App Lock PIN enabled.", Toast.LENGTH_SHORT).show()
+                                    val code = appLockManager.generateRecoveryCode()
+                                    Toast.makeText(this, "App Lock PIN enabled. Save your recovery code!", Toast.LENGTH_SHORT).show()
+                                    code
+                                } else {
+                                    null
                                 }
                             } else {
                                 appLockManager.disableLock()
                                 appLockEnabled = false
                                 Toast.makeText(this, "App Lock disabled.", Toast.LENGTH_SHORT).show()
+                                null
                             }
                         },
                         trustedAppsCount = trustedAppsCount,
@@ -681,6 +700,10 @@ class MainActivity : FragmentActivity() {
                             app.trustedAppsStore.clearAll()
                             trustedAppsCount = 0
                             Toast.makeText(this, "Local trust exceptions cleared.", Toast.LENGTH_SHORT).show()
+                        },
+                        onRevisitIntroClick = {
+                            navigationStack.clear()
+                            currentScreen = CurrentScreen.SPLASH
                         }
                     )
 
@@ -845,26 +868,53 @@ class MainActivity : FragmentActivity() {
                     )
                 }
 
-                // FT-07: In-App PIN + Biometric Lock Gate when enabled by user
+                // FT-07: In-App PIN + Biometric + Recovery Code Lock Gate when enabled by user
                 if (appLockEnabled && !isAppUnlocked) {
                     val logs = remember(appLockError) { appLockManager.getIntruderAlertLogs() }
+                    var recoveryMode by remember { mutableStateOf(false) }
+                    var recoveryCodeInput by remember { mutableStateOf("") }
+                    var recoveryNewPin by remember { mutableStateOf("") }
                     AlertDialog(
                         onDismissRequest = {},
                         containerColor = com.biantivirus.security.ui.theme.BgCard,
                         titleContentColor = com.biantivirus.security.ui.theme.GoldAccent,
                         textContentColor = com.biantivirus.security.ui.theme.TextPrimary,
-                        title = { Text("BI Antivirus Locked") },
+                        title = { Text(if (recoveryMode) "Recover App Lock PIN" else "BI Antivirus Locked") },
                         text = {
                             androidx.compose.foundation.layout.Column {
-                                Text("Enter your App Lock PIN or use Biometrics to continue.")
-                                OutlinedTextField(
-                                    value = appLockPinInput,
-                                    onValueChange = { if (it.length <= 8 && it.all { c -> c.isDigit() }) appLockPinInput = it },
-                                    label = { Text("PIN") },
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                                    singleLine = true
-                                )
+                                if (!recoveryMode) {
+                                    Text("Enter your App Lock PIN or use Biometrics to continue.")
+                                    OutlinedTextField(
+                                        value = appLockPinInput,
+                                        onValueChange = { if (it.length <= 8 && it.all { c -> c.isDigit() }) appLockPinInput = it },
+                                        label = { Text("PIN") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                        singleLine = true
+                                    )
+                                    TextButton(onClick = { recoveryMode = true; appLockError = null }) {
+                                        Text("Forgot PIN? Use Recovery Code", color = com.biantivirus.security.ui.theme.GoldAccent)
+                                    }
+                                } else {
+                                    Text("Enter your 12-character backup recovery code and a new 4-8 digit PIN.")
+                                    OutlinedTextField(
+                                        value = recoveryCodeInput,
+                                        onValueChange = { recoveryCodeInput = it.uppercase() },
+                                        label = { Text("Recovery Code (e.g. ABCD-EFGH-2345)") },
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = recoveryNewPin,
+                                        onValueChange = { if (it.length <= 8 && it.all { c -> c.isDigit() }) recoveryNewPin = it },
+                                        label = { Text("New 4-8 digit PIN") },
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                                        singleLine = true
+                                    )
+                                    TextButton(onClick = { recoveryMode = false; appLockError = null }) {
+                                        Text("Back to PIN Entry", color = com.biantivirus.security.ui.theme.TextSecondary)
+                                    }
+                                }
                                 appLockError?.let { err ->
                                     Text(err, color = com.biantivirus.security.ui.theme.StatusDanger)
                                 }
@@ -876,23 +926,36 @@ class MainActivity : FragmentActivity() {
                         confirmButton = {
                             Button(
                                 onClick = {
-                                    val verifyRes = appLockManager.verifyPinDetailed(appLockPinInput)
-                                    if (verifyRes.success) {
-                                        isAppUnlocked = true
-                                        appLockPinInput = ""
-                                        appLockError = null
+                                    if (!recoveryMode) {
+                                        val verifyRes = appLockManager.verifyPinDetailed(appLockPinInput)
+                                        if (verifyRes.success) {
+                                            isAppUnlocked = true
+                                            appLockPinInput = ""
+                                            appLockError = null
+                                        } else {
+                                            appLockError = verifyRes.message
+                                        }
                                     } else {
-                                        appLockError = verifyRes.message
+                                        if (appLockManager.verifyRecoveryCodeAndReset(recoveryCodeInput, recoveryNewPin)) {
+                                            isAppUnlocked = true
+                                            recoveryCodeInput = ""
+                                            recoveryNewPin = ""
+                                            recoveryMode = false
+                                            appLockError = null
+                                            Toast.makeText(this@MainActivity, "PIN reset using recovery code.", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            appLockError = "Invalid recovery code or PIN format (4-8 digits)."
+                                        }
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = com.biantivirus.security.ui.theme.GoldAccent,
                                     contentColor = com.biantivirus.security.ui.theme.BgDarkest
                                 )
-                            ) { Text("Unlock") }
+                            ) { Text(if (recoveryMode) "Reset PIN" else "Unlock") }
                         },
                         dismissButton = {
-                            if (canUseBiometricUnlock()) {
+                            if (!recoveryMode && canUseBiometricUnlock()) {
                                 TextButton(onClick = { launchBiometricPrompt() }) {
                                     Text("Biometrics", color = com.biantivirus.security.ui.theme.GoldAccent)
                                 }

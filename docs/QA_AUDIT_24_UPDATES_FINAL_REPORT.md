@@ -1,23 +1,24 @@
-# BI Antivirus Android v2.7.8 — Final Desktop & Emulator QA Completion Report
+# BI Antivirus Android v2.8.0 — Final Desktop & Emulator QA Completion Report
 
-**Date:** 2026-12-25  
+**Date:** 2026-12-26  
 **Project:** `D:\BI-Antivirus` (`com.biantivirus.security`)  
-**Baseline:** `main` @ `571c6ca` (`v2.7.7`, `versionCode = 22`)  
-**Candidate Build:** `v2.7.8` (`versionCode = 23`, local-only — NOT committed/pushed/tagged/published)
+**Baseline:** `main` @ `fb9258a573a67330f0abbb3c17774efbea8c9b3d` (`v2.7.8` published)  
+**Local Release Candidate:** `v2.8.0` (`versionCode = 25`, local-only — NOT committed/pushed/published)
 
 ---
 
 ## 1. Verification Tiers & Executive Totals
 
 - **Desktop Verified (Unit + Lint + Build):**
-  - `gradle testDebugUnitTest --no-daemon`: **156 / 156 passed** (`0` failures, `0` errors, `0` skipped)
+  - `gradle testDebugUnitTest --no-daemon`: **158 / 158 passed** (`0` failures, `0` errors, `0` skipped)
   - `gradle lintDebug --no-daemon`: **Passed** (`0` fatal errors)
   - `gradle assembleDebug assembleRelease --no-daemon`: **Passed**
 - **Emulator Verified (Android 14 API 34 `bi717_api34`):**
-  - `gradle connectedDebugAndroidTest --no-daemon`: **10 / 10 passed** (`0` failures, `0` skipped)
-  - 227-APK Full Emulator Scan (`QA24_FULL100`): `TotalApps=227 | Verified=224 | ColdMs=26457 | WarmMs=5896` (warm scan under 6s for 227 APKs!)
-  - Cold vs. Warm User App Scan (`QA24_PERF`): `Scanned=4 | ColdMs=10188 | WarmMs=571`
-  - 95-App Cache Benchmark & Invalidation (`QA24_CACHE95`): `writeMs=1005 | warmReadMs=38`, plus invalidation verified on `versionCode`, `lastUpdateTime`, `apkSha256`, and `signingCertSha256` changes
+  - `gradle connectedDebugAndroidTest --no-daemon`: **12 / 12 passed** (`0` failures, `0` skipped, including Splash -> 7-page Onboarding & Keystore AppLock recovery)
+  - 227-APK Full Emulator Scan (`QA24_FULL100`): `TotalApps=227 | Verified=224 | ColdMs=26214 | WarmMs=4367` (warm scan under 4.4s for 227 APKs!)
+  - Cold vs. Warm User App Scan (`QA24_PERF`): `Scanned=4 | ColdMs=8358 | WarmMs=407`
+  - 95-App Cache Benchmark & Invalidation (`QA24_CACHE95`): `writeMs=1086 | warmReadMs=56`, plus invalidation verified on `versionCode`, `lastUpdateTime`, `apkSha256`, and `signingCertSha256` changes
+  - Corrupted Cache Recovery & `TrustedAppsStore` Revocation (`corruptedCacheEntryInvalidatedAndTrustedAppsStoreRevocationPersists`): verified corrupted enum row invalidation + fresh rescan + `SharedPreferences` trust/cert-mismatch/revocation
   - `v2.7.7` → `v2.7.8` `adb install -r` in-place upgrade succeeded (`versionCode=23`, `versionName=2.7.8`)
   - Real SQLite v1→v2 migration preserved legacy `scan_history` rows; `clearHistory()` left `TrustedAppsStore` intact
   - Real Android `Intent` resolution verified for `ACTION_APPLICATION_DETAILS_SETTINGS` (`Manage Permissions`) and `ACTION_WIRELESS_SETTINGS` (`Private DNS`)
@@ -74,9 +75,9 @@ All entries in `WifiSecurityAuditor.TELECOM_DNS_REGISTRY` are **specific documen
 
 ## 4. Artifact, Security & Integrity Summary
 
-- **Release APK:** `D:\BI-Antivirus\release\BI_Antivirus_Android_v2.7.8.apk` (`7,456,361` bytes)
-  - **APK SHA-256:** `ff8b282c1b8e9a412b583558929c92113340ab5f0873d6f3e6781e91d1bac980` (`release\SHA256_MANIFEST_v2.7.8.txt`)
-  - **Signer SHA-256:** `246a5726817e1afb96b3f107ca00e88a76636f62c3d50109ad9f0e1109641917` (`CN=BI Antivirus Enterprise` — **identical to `v2.7.7`**)
-  - **Manifest:** `com.biantivirus.security`, `versionCode='23'`, `versionName='2.7.8'`, `sdkVersion='26'`, `targetSdkVersion='34'`
+- **Release APK:** `D:\BI-Antivirus\release\BI_Antivirus_Android_v2.8.0.apk` (`7,698,669` bytes)
+  - **APK SHA-256:** `214d487f02244f3868d60744dc84db14b31a9148fe31dd83bb1f185df587e433` (`release\SHA256_MANIFEST_v2.8.0.txt`)
+  - **Signer SHA-256:** `246a5726817e1afb96b3f107ca00e88a76636f62c3d50109ad9f0e1109641917` (`CN=BI Antivirus Enterprise` — **identical to `v2.7.8` / `v2.7.7`**)
+  - **Manifest:** `com.biantivirus.security`, `versionCode='25'`, `versionName='2.8.0'`, `sdkVersion='26'`, `targetSdkVersion='34'`
 - **CodeRabbit Limitation:** Hosted CodeRabbit MCP is authenticated for `jitendersainik2006-ops/BI-Antivirus`, but local `coderabbit` CLI is not installed on Windows to review uncommitted local diffs without pushing.
 - **Preservation:** `bi_antivirus/` untouched, all 7 `data/*.db` SHA-256 hashes unchanged, `data/threat_intel_ecdsa_private.key` intact (`92` bytes), `scripts/issuer/issue_license.py` preserved, and zero Git commit/push/tag/release performed.

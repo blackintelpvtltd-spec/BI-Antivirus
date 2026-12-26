@@ -286,6 +286,46 @@ class Qa24UpdatesTest {
     }
 
     @Test
+    fun `UPD-01 spoofed Play Store installer without valid cert never becomes VERIFIED`() {
+        val engine = AppScannerEngine(
+            signatureDb = SignatureDatabase(),
+            installerLookup = { "com.android.vending" },
+            certHistoryLookup = { listOf("9".repeat(64)) }
+        )
+        val pkg = PackageInfo().apply {
+            packageName = "com.example.spoofed"
+            versionName = "1.0"
+            applicationInfo = ApplicationInfo().apply {
+                sourceDir = "/nonexistent/fake.apk"
+                targetSdkVersion = 34
+            }
+        }
+        val res = engine.scanPackage(pkg, "Spoofed Play App")
+        assertTrue(res.classification != AppClassification.VERIFIED)
+        assertEquals(AppClassification.UNKNOWN, res.classification)
+    }
+
+    @Test
+    fun `PermissionHelper evaluates granted denied permanently denied and not required states`() {
+        assertEquals(
+            com.biantivirus.security.core.PermissionState.GRANTED,
+            PermissionHelper.evaluateRuntimePermissionState(isGranted = true, wasRequestedBefore = false, shouldShowRationale = false)
+        )
+        assertEquals(
+            com.biantivirus.security.core.PermissionState.DENIED,
+            PermissionHelper.evaluateRuntimePermissionState(isGranted = false, wasRequestedBefore = false, shouldShowRationale = false)
+        )
+        assertEquals(
+            com.biantivirus.security.core.PermissionState.PERMANENTLY_DENIED,
+            PermissionHelper.evaluateRuntimePermissionState(isGranted = false, wasRequestedBefore = true, shouldShowRationale = false)
+        )
+        assertEquals(
+            com.biantivirus.security.core.PermissionState.NOT_REQUIRED,
+            PermissionHelper.evaluateNotificationState(sdkInt = 30, isGranted = false, wasRequestedBefore = false, shouldShowRationale = false)
+        )
+    }
+
+    @Test
     fun `UPD-14 and UPD-22 Settings action constants are valid`() {
         assertEquals("android.settings.APPLICATION_DETAILS_SETTINGS", android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
         assertEquals("android.settings.WIRELESS_SETTINGS", android.provider.Settings.ACTION_WIRELESS_SETTINGS)

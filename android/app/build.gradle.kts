@@ -21,8 +21,8 @@ android {
         applicationId = "com.biantivirus.security"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "2.7.8"
+        versionCode = 25
+        versionName = "2.8.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

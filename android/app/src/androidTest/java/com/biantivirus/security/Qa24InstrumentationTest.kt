@@ -443,4 +443,99 @@ class Qa24InstrumentationTest {
         android.util.Log.i("QA24_FULL100", "TotalApps=${cold.size} | Verified=$verifiedCount | ColdMs=$coldMs | WarmMs=$warmMs")
         assertTrue("Expected warm scan ($warmMs ms) faster than cold scan ($coldMs ms)", warmMs < coldMs)
     }
+
+    @Test
+    fun corruptedCacheEntryInvalidatedAndTrustedAppsStoreRevocationPersists() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val db = ScanHistoryDatabase(ctx)
+        db.clearAppScanCache()
+
+        // 1. Insert a corrupted enum row into app_scan_cache and ensure rescanning self-package succeeds cleanly
+        val selfPkgInfo = ctx.packageManager.getPackageInfo(
+            ctx.packageName,
+            android.content.pm.PackageManager.GET_PERMISSIONS or android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        )
+        val engine = AppScannerEngine(context = ctx, signatureDb = SignatureDatabase(ctx), historyDb = db)
+        val firstScan = engine.scanPackage(selfPkgInfo, "BI Antivirus", quickScanMode = true)
+        // Debug-signed test APK is expected to be SUSPICIOUS (or VERIFIED if release-signed)
+        assertTrue(
+            firstScan.classification == AppClassification.SUSPICIOUS ||
+                firstScan.classification == AppClassification.VERIFIED
+        )
+
+        // Corrupt the cached classification in SQLite
+        db.writableDatabase.execSQL(
+            "UPDATE app_scan_cache SET classification = 'CORRUPTED_ENUM' WHERE package_name = ?",
+            arrayOf(ctx.packageName)
+        )
+        val recoveredScan = engine.scanPackage(selfPkgInfo, "BI Antivirus", quickScanMode = true)
+        assertEquals(firstScan.classification, recoveredScan.classification)
+
+        // 2. TrustedAppsStore persistence, cert-mismatch rejection, and revocation
+        val store = TrustedAppsStore(ctx)
+        store.clearAll()
+        val certA = "1".repeat(64)
+        val certB = "2".repeat(64)
+        assertTrue(store.trustApp("com.test.trust", certA))
+        assertTrue(store.isAppTrusted("com.test.trust", certA))
+        assertTrue(!store.isAppTrusted("com.test.trust", certB))
+        store.untrustApp("com.test.trust")
+        assertTrue(!store.isAppTrusted("com.test.trust", certA))
+    }
+
+    @Test
+    fun splashAndSevenPageOnboardingAndAppLockRecoveryWork() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+
+        // 1. Keystore-backed AppLockManager PIN + 60-bit one-time recovery code + rate limit
+        val lockMgr = com.biantivirus.security.core.AppLockManager(ctx)
+        lockMgr.disableLock()
+        assertTrue(lockMgr.setPin("2580"))
+        val recovery = lockMgr.generateRecoveryCode()
+        assertEquals(14, recovery.length) // XXXX-XXXX-XXXX
+        assertTrue(!lockMgr.verifyRecoveryCodeAndReset("WRONG-CODE-0000", "1357"))
+        assertTrue(lockMgr.verifyRecoveryCodeAndReset(recovery, "1357"))
+        assertTrue(lockMgr.verifyPin("1357"))
+        // One-time recovery: reusing the same code must fail
+        assertTrue(!lockMgr.verifyRecoveryCodeAndReset(recovery, "9999"))
+        // Brute-force rate limiting on PIN
+        repeat(5) { lockMgr.verifyPinDetailed("0000") }
+        val lockedOut = lockMgr.verifyPinDetailed("1357")
+        assertTrue(lockedOut.lockedOut)
+        lockMgr.disableLock()
+
+        // 2. Splash -> 7-page Onboarding UI flow (single setContent state transition)
+        var splashDone = false
+        var onboardingDone = false
+        composeRule.setContent {
+            val showOnboarding = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+            BIAntivirusTheme {
+                if (!showOnboarding.value) {
+                    com.biantivirus.security.ui.screens.SplashScreen(
+                        animationsEnabled = false,
+                        onContinue = {
+                            splashDone = true
+                            showOnboarding.value = true
+                        }
+                    )
+                } else {
+                    com.biantivirus.security.ui.screens.OnboardingScreen(
+                        onActivateProtection = { onboardingDone = true }
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("BI ANTIVIRUS").assertIsDisplayed()
+        composeRule.onNodeWithText("BLACK INTEL SECURITY").assertIsDisplayed()
+        composeRule.onNodeWithText("Tap anywhere to continue").performClick()
+        assertTrue(splashDone)
+
+        composeRule.onNodeWithText("Advanced Threat Detection").assertIsDisplayed()
+        repeat(6) {
+            composeRule.onNodeWithText("Next").performClick()
+        }
+        composeRule.onNodeWithText("Threat Intelligence Protection").assertIsDisplayed()
+        composeRule.onNodeWithText("Get Started").performClick()
+        assertTrue(onboardingDone)
+    }
 }

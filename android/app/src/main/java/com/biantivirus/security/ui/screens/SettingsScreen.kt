@@ -41,9 +41,10 @@ fun SettingsScreen(
     isSyncingIntel: Boolean = false,
     onSyncIntelClick: () -> Unit = {},
     appLockEnabled: Boolean = false,
-    onConfigureAppLockClick: (String?) -> Unit = {},
+    onConfigureAppLockClick: (String?) -> String? = { null },
     trustedAppsCount: Int = 0,
-    onClearTrustedAppsClick: () -> Unit = {}
+    onClearTrustedAppsClick: () -> Unit = {},
+    onRevisitIntroClick: () -> Unit = {}
 ) {
     var heuristicEnabled by remember { mutableStateOf(prefs.isHeuristicEnabled) }
     var autoQuarantine by remember { mutableStateOf(prefs.isAutoQuarantine) }
@@ -288,6 +289,9 @@ fun SettingsScreen(
             )
             Spacer(modifier = Modifier.height(10.dp))
             var pinInput by remember { mutableStateOf("") }
+            var pinConfirmInput by remember { mutableStateOf("") }
+            var pinSetupError by remember { mutableStateOf<String?>(null) }
+            var generatedRecoveryCode by remember { mutableStateOf<String?>(null) }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -313,7 +317,7 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = BorderSubtle)
 
-                    Text("App Lock (In-App PIN)", color = TextPrimary, fontSize = 14.sp)
+                    Text("App Lock (Keystore PBKDF2 PIN + Biometrics)", color = TextPrimary, fontSize = 14.sp)
                     Text(
                         text = if (appLockEnabled) "Enabled (protects BI Antivirus entry)" else "Disabled",
                         color = if (appLockEnabled) StatusSafe else TextSecondary,
@@ -322,18 +326,46 @@ fun SettingsScreen(
                     if (!appLockEnabled) {
                         OutlinedTextField(
                             value = pinInput,
-                            onValueChange = { if (it.length <= 8 && it.all { c -> c.isDigit() }) pinInput = it },
+                            onValueChange = {
+                                if (it.length <= 8 && it.all { c -> c.isDigit() }) {
+                                    pinInput = it
+                                    pinSetupError = null
+                                }
+                            },
                             label = { Text("Enter 4-8 digit PIN", fontSize = 12.sp) },
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedTextField(
+                            value = pinConfirmInput,
+                            onValueChange = {
+                                if (it.length <= 8 && it.all { c -> c.isDigit() }) {
+                                    pinConfirmInput = it
+                                    pinSetupError = null
+                                }
+                            },
+                            label = { Text("Confirm 4-8 digit PIN", fontSize = 12.sp) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        pinSetupError?.let { err ->
+                            Text(err, color = StatusDanger, fontSize = 11.sp)
+                        }
                         Button(
                             onClick = {
-                                if (pinInput.length >= 4) {
-                                    onConfigureAppLockClick(pinInput)
-                                    pinInput = ""
+                                when {
+                                    pinInput.length < 4 -> pinSetupError = "PIN must be 4 to 8 digits."
+                                    pinInput != pinConfirmInput -> pinSetupError = "PINs do not match."
+                                    else -> {
+                                        generatedRecoveryCode = onConfigureAppLockClick(pinInput)
+                                        pinInput = ""
+                                        pinConfirmInput = ""
+                                        pinSetupError = null
+                                    }
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest)
@@ -341,9 +373,28 @@ fun SettingsScreen(
                             Text("Enable PIN Lock", fontSize = 12.sp)
                         }
                     } else {
-                        OutlinedButton(onClick = { onConfigureAppLockClick(null) }) {
+                        generatedRecoveryCode?.let { code ->
+                            Text(
+                                text = "Save Backup Recovery Code (shown once): $code",
+                                color = GoldAccent,
+                                fontSize = 12.sp
+                            )
+                        }
+                        OutlinedButton(onClick = {
+                            generatedRecoveryCode = null
+                            onConfigureAppLockClick(null)
+                        }) {
                             Text("Disable PIN Lock", color = StatusDanger, fontSize = 12.sp)
                         }
+                    }
+
+                    HorizontalDivider(color = BorderSubtle)
+
+                    OutlinedButton(
+                        onClick = onRevisitIntroClick,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Revisit App Introduction", color = GoldAccent, fontSize = 12.sp)
                     }
 
                     HorizontalDivider(color = BorderSubtle)
@@ -442,6 +493,7 @@ fun SettingsScreen(
                                     PermissionState.GRANTED, PermissionState.NOT_REQUIRED -> StatusSafe
                                     PermissionState.DENIED -> GoldAccent
                                     PermissionState.PERMANENTLY_DENIED -> StatusDanger
+                                    PermissionState.RESTRICTED_OR_UNAVAILABLE -> TextSecondary
                                 }
                                 Column {
                                     Row(

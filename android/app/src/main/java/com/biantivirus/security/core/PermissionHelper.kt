@@ -16,7 +16,8 @@ enum class PermissionState {
     GRANTED,
     DENIED,
     PERMANENTLY_DENIED,
-    NOT_REQUIRED
+    NOT_REQUIRED,
+    RESTRICTED_OR_UNAVAILABLE
 }
 
 enum class PermissionCategory(val label: String) {
@@ -85,6 +86,9 @@ object PermissionHelper {
         wasRequestedBefore: Boolean,
         shouldShowRationale: Boolean
     ): PermissionState {
+        if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            return PermissionState.RESTRICTED_OR_UNAVAILABLE
+        }
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         return evaluateRuntimePermissionState(granted, wasRequestedBefore, shouldShowRationale)
     }

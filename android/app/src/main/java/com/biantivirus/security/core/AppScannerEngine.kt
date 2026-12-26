@@ -320,8 +320,12 @@ class AppScannerEngine(
         if (quickScanMode && historyDb != null && sha256.isNotEmpty() && !currentUserTrusted) {
             val cached = historyDb.getCachedAppScan(pkg.packageName, vCode, pkg.lastUpdateTime, sha256, certSha256)
             if (cached != null) {
-                val cachedClass = try { AppClassification.valueOf(cached.classification) } catch (_: Exception) { AppClassification.UNKNOWN }
-                val cachedVerdict = try { ScanVerdict.valueOf(cached.verdict) } catch (_: Exception) { ScanVerdict.CLEAN }
+                val cachedClass = try { AppClassification.valueOf(cached.classification) } catch (_: Exception) { null }
+                val cachedVerdict = try { ScanVerdict.valueOf(cached.verdict) } catch (_: Exception) { null }
+                if (cachedClass == null || cachedVerdict == null) {
+                    // Corrupted cache entry: invalidate and fall through to a fresh scan
+                    try { historyDb.invalidateAppScanCache(pkg.packageName) } catch (_: Exception) {}
+                } else {
                 val installerPkg = getInstallerPackage(pkg.packageName)
                 val provenance = classifyProvenance(installerPkg, isSystem)
                 val rules = if (cached.matchedRulesCsv.isBlank()) emptyList() else cached.matchedRulesCsv.split("|")
@@ -372,6 +376,7 @@ class AppScannerEngine(
                     showUninstallAction = showUninstall,
                     userTrusted = false
                 )
+                }
             }
         }
 
@@ -585,7 +590,7 @@ class AppScannerEngine(
             val certAudit = CertificateInspector.inspectApkSigningBlock(apkFile).let { v1 ->
                 if (v1.parsed) v1 else (extractSigningCertBytes(pkg)?.let { CertificateInspector.inspectX509Bytes(it) } ?: v1)
             }
-            if (certAudit.parsed && certAudit.findings.isNotEmpty() && !isTrustedStoreOrSystem) {
+            if (certAudit.parsed && certAudit.findings.isNotEmpty() && (!isTrustedStoreOrSystem || certAudit.isDebugCert)) {
                 matchedRules.addAll(certAudit.findings)
                 evidence.add("X509_SUBJECT:${certAudit.subjectDn}")
                 if (certAudit.isDebugCert && verdict == ScanVerdict.CLEAN) {

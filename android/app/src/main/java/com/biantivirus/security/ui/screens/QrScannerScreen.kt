@@ -186,6 +186,26 @@ fun QrScannerScreen(
                         }
                     }
                 }
+                PermissionState.RESTRICTED_OR_UNAVAILABLE, PermissionState.NOT_REQUIRED -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BgCard)
+                            .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                            .padding(16.dp)
+                    ) {
+                        Column {
+                            Text("Camera Hardware Unavailable or Restricted", color = TextSecondary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                "This device does not expose compatible camera hardware or camera access is restricted by device policy.",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
                 else -> {
                     // Camera Preview when explicitly started
                     if (scannerActive) {

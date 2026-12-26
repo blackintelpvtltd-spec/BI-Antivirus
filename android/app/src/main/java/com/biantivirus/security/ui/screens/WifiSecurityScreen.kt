@@ -145,7 +145,13 @@ fun WifiSecurityScreen(
                                 } catch (_: Exception) {
                                     try {
                                         context.startActivity(Intent(Settings.ACTION_SETTINGS))
-                                    } catch (_: Exception) {}
+                                    } catch (_: Exception) {
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Unable to open Android Network Settings.",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
                                 }
                             },
                             shape = RoundedCornerShape(8.dp),

@@ -2,6 +2,8 @@ package com.biantivirus.security.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -26,15 +28,17 @@ class AppLockManager(
     private val prefs: SharedPreferences,
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
-    constructor(context: Context) : this(
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    )
+    constructor(context: Context) : this(createSecurePrefs(context))
 
     companion object {
         private const val PREFS_NAME = "bi_app_lock_prefs"
+        private const val SECURE_PREFS_NAME = "bi_app_lock_keystore_prefs"
         private const val KEY_ENABLED = "app_lock_enabled"
         private const val KEY_PIN_HASH = "app_lock_pin_hash"
         private const val KEY_PIN_SALT = "app_lock_pin_salt"
+        private const val KEY_RECOVERY_HASH = "app_lock_recovery_hash"
+        private const val KEY_RECOVERY_SALT = "app_lock_recovery_salt"
+        private const val KEY_SENSITIVE_AREAS_ONLY = "app_lock_sensitive_areas_only"
         private const val KEY_FAILED_ATTEMPTS = "app_lock_failed_attempts"
         private const val KEY_LOCKOUT_UNTIL_MS = "app_lock_until_ms"
         private const val KEY_INTRUDER_LOG = "app_lock_intruder_log"
@@ -43,6 +47,23 @@ class AppLockManager(
         const val PBKDF2_KEY_BITS = 256
         const val MAX_FAILED_ATTEMPTS = 5
         const val LOCKOUT_DURATION_MS = 30_000L
+
+        private fun createSecurePrefs(context: Context): SharedPreferences {
+            return try {
+                val masterKey = MasterKey.Builder(context)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    context,
+                    SECURE_PREFS_NAME,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            } catch (_: Exception) {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            }
+        }
     }
 
     fun isLockEnabled(): Boolean =
@@ -68,7 +89,8 @@ class AppLockManager(
 
     fun verifyPinDetailed(pin: String): PinVerifyResult {
         val now = clockMs()
-        val lockoutUntil = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L)
+        val rawLockoutUntil = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L)
+        val lockoutUntil = if (rawLockoutUntil - now > LOCKOUT_DURATION_MS) now + LOCKOUT_DURATION_MS else rawLockoutUntil
         if (lockoutUntil > now) {
             val remSec = ((lockoutUntil - now + 999L) / 1000L).coerceAtLeast(1L)
             return PinVerifyResult(
@@ -135,11 +157,76 @@ class AppLockManager(
         return setPin(newPin)
     }
 
+    fun generateRecoveryCode(): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val rng = SecureRandom()
+        val code = (1..12).map { chars[rng.nextInt(chars.length)] }.joinToString("")
+        val formatted = "${code.substring(0, 4)}-${code.substring(4, 8)}-${code.substring(8, 12)}"
+        val saltBytes = ByteArray(16).also { rng.nextBytes(it) }
+        val saltB64 = Base64.getEncoder().encodeToString(saltBytes)
+        val hashB64 = derivePbkdf2Hash(code, saltBytes)
+        prefs.edit()
+            .putString(KEY_RECOVERY_SALT, saltB64)
+            .putString(KEY_RECOVERY_HASH, hashB64)
+            .apply()
+        return formatted
+    }
+
+    fun verifyRecoveryCodeAndReset(recoveryCode: String, newPin: String): Boolean {
+        val now = clockMs()
+        val rawLockoutUntil = prefs.getLong(KEY_LOCKOUT_UNTIL_MS, 0L)
+        val lockoutUntil = if (rawLockoutUntil - now > LOCKOUT_DURATION_MS) now + LOCKOUT_DURATION_MS else rawLockoutUntil
+        if (lockoutUntil > now) return false
+
+        val cleanCode = recoveryCode.trim().uppercase().replace("-", "")
+        val cleanPin = newPin.trim()
+        if (cleanCode.length != 12 || cleanPin.length !in 4..8 || !cleanPin.all { it.isDigit() }) return false
+        val saltB64 = prefs.getString(KEY_RECOVERY_SALT, null) ?: return false
+        val expectedB64 = prefs.getString(KEY_RECOVERY_HASH, null) ?: return false
+        val saltBytes = try {
+            Base64.getDecoder().decode(saltB64)
+        } catch (_: Exception) {
+            return false
+        }
+        val actualB64 = derivePbkdf2Hash(cleanCode, saltBytes)
+        val matches = MessageDigest.isEqual(
+            actualB64.toByteArray(Charsets.UTF_8),
+            expectedB64.toByteArray(Charsets.UTF_8)
+        )
+        if (!matches) {
+            val newFails = prefs.getInt(KEY_FAILED_ATTEMPTS, 0) + 1
+            recordIntruderAlert(now, "Failed recovery attempt #$newFails")
+            if (newFails >= MAX_FAILED_ATTEMPTS) {
+                prefs.edit()
+                    .putInt(KEY_FAILED_ATTEMPTS, 0)
+                    .putLong(KEY_LOCKOUT_UNTIL_MS, now + LOCKOUT_DURATION_MS)
+                    .apply()
+            } else {
+                prefs.edit().putInt(KEY_FAILED_ATTEMPTS, newFails).apply()
+            }
+            return false
+        }
+        // One-time recovery: invalidate used recovery code immediately before setting new PIN
+        prefs.edit()
+            .remove(KEY_RECOVERY_HASH)
+            .remove(KEY_RECOVERY_SALT)
+            .apply()
+        return setPin(cleanPin)
+    }
+
+    fun isSensitiveAreasOnly(): Boolean = prefs.getBoolean(KEY_SENSITIVE_AREAS_ONLY, false)
+
+    fun setSensitiveAreasOnly(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SENSITIVE_AREAS_ONLY, enabled).apply()
+    }
+
     fun disableLock() {
         prefs.edit()
             .putBoolean(KEY_ENABLED, false)
             .remove(KEY_PIN_HASH)
             .remove(KEY_PIN_SALT)
+            .remove(KEY_RECOVERY_HASH)
+            .remove(KEY_RECOVERY_SALT)
             .putInt(KEY_FAILED_ATTEMPTS, 0)
             .putLong(KEY_LOCKOUT_UNTIL_MS, 0L)
             .apply()
