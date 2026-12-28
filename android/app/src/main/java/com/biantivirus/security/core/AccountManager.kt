@@ -121,7 +121,15 @@ class AccountManager(
         if (prefs != null) prefs.edit().putBoolean(key, value).apply() else memoryBoolFallback[key] = value
     }
 
-    fun getBackendBaseUrl(): String = getStr(KEY_BACKEND_URL, "").trim()
+    fun getBackendBaseUrl(): String {
+        val stored = getStr(KEY_BACKEND_URL, "").trim()
+        if (stored.isNotEmpty()) return stored
+        return try {
+            com.biantivirus.security.BuildConfig.BI_ACCOUNT_API_URL.trim().trimEnd('/')
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 
     fun setBackendBaseUrl(url: String): Boolean {
         val clean = url.trim().trimEnd('/')
@@ -191,6 +199,24 @@ class AccountManager(
         }
     }
 
+    fun checkBackendHealth(): Pair<Boolean, String> {
+        val base = getBackendBaseUrl()
+        if (base.isBlank()) {
+            return false to "Backend URL not configured (Local QA Test Mode active)."
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/health", null)
+        if (code !in 200..299) {
+            return false to json.optString("error", "Backend health check failed (HTTP $code).")
+        }
+        val emailMode = json.optString("email_mode", "UNKNOWN")
+        val prodReady = json.optBoolean("production_ready", emailMode == "RESEND_LIVE")
+        return if (prodReady && emailMode == "RESEND_LIVE") {
+            true to "Backend online • Email mode: RESEND_LIVE"
+        } else {
+            false to "Backend online, but email mode is $emailMode (live Resend OTP not active)."
+        }
+    }
+
     fun syncProfile(): AuthActionResult {
         val base = getBackendBaseUrl()
         if (base.isBlank()) {
@@ -237,6 +263,16 @@ class AccountManager(
                 putBool(KEY_EMAIL_VERIFIED, false)
                 putBool(KEY_SIGNED_IN, false)
                 putStr(KEY_PLAN_TIER, Edition.FREE.name)
+                val otpDispatched = json.optBoolean("otp_dispatched", true)
+                val deliveryMode = json.optString("delivery_mode", "")
+                if (!otpDispatched || deliveryMode == "UNCONFIGURED") {
+                    val errMsg = json.optString("error", json.optString("message", "Email OTP delivery failed."))
+                    return AuthActionResult(
+                        success = false,
+                        message = errMsg,
+                        requiresEmailVerification = true
+                    )
+                }
                 return AuthActionResult(
                     success = true,
                     message = json.optString("message", "Account created on Free Plan. Verify email with 6-digit OTP."),

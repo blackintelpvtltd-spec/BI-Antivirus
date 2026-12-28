@@ -339,6 +339,15 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertTrue(ok_can)
         self.assertEqual("FREE", can_res["tier"])
 
+    def test_production_mode_blocks_mock_fallback_and_surfaces_email_error(self):
+        prod_svc = AccountService(db=self.db, email_adapter=None, production_mode=True)
+        self.assertEqual("UNCONFIGURED", prod_svc.email_adapter.mode_name)
+        ok_reg, reg_res = prod_svc.register("prod@example.com", "StrongPass123!")
+        self.assertTrue(ok_reg)
+        self.assertFalse(reg_res["otp_dispatched"])
+        self.assertIn("error", reg_res)
+        self.assertIn("not configured", reg_res["error"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

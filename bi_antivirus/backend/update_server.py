@@ -683,6 +683,7 @@ class CentralUpdateHTTPSServer:
                                 "service": "BI-Central-Update",
                                 "accounts_db": "ok",
                                 "email_mode": backend_ref.accounts.email_adapter.mode_name,
+                                "production_ready": backend_ref.accounts.email_adapter.mode_name == "RESEND_LIVE",
                             },
                         )
                     elif path == "/api/v1/admin/fleet":

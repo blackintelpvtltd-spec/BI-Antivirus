@@ -135,6 +135,15 @@ class ResendEmailAdapter(EmailProviderAdapter):
         return False, last_err
 
 
+class UnconfiguredEmailAdapter(EmailProviderAdapter):
+    """Fail-closed production adapter when Resend credentials are missing (never uses mock delivery)."""
+
+    mode_name = "UNCONFIGURED"
+
+    def send_otp_email(self, to_email: str, otp_code: str, purpose: str) -> Tuple[bool, str]:
+        return False, "Live email OTP service (Resend) is not configured on the backend."
+
+
 class MockEmailAdapter(EmailProviderAdapter):
     """Local QA/test-mode email adapter (records dispatches in memory without claiming live delivery)."""
 
@@ -336,13 +345,23 @@ class AccountService:
         payment_adapter: Optional[PaymentProviderAdapter] = None,
         session_secret: Optional[bytes] = None,
         premium_plans_json: Optional[str] = None,
+        production_mode: Optional[bool] = None,
     ):
         self.db = db
+        if production_mode is None:
+            self.production_mode = os.environ.get("BI_PRODUCTION_MODE", "").strip().lower() in ("1", "true", "yes")
+        else:
+            self.production_mode = production_mode
         if email_adapter is not None:
             self.email_adapter = email_adapter
         else:
             resend = ResendEmailAdapter()
-            self.email_adapter = resend if resend.is_configured() else MockEmailAdapter()
+            if resend.is_configured():
+                self.email_adapter = resend
+            elif self.production_mode:
+                self.email_adapter = UnconfiguredEmailAdapter()
+            else:
+                self.email_adapter = MockEmailAdapter()
         self.payment_adapter = payment_adapter or PaymentProviderAdapter()
         self._session_secret = session_secret or secrets.token_bytes(32)
         self._premium_plans_json = premium_plans_json or os.environ.get("BI_PREMIUM_PLANS_JSON", "")
@@ -477,7 +496,7 @@ class AccountService:
             conn.commit()
 
         otp_ok, otp_res = self.send_otp(clean_email, purpose="verify_email", now_ts=now)
-        return True, {
+        res_payload: Dict[str, Any] = {
             "email": clean_email,
             "email_verified": False,
             "plan": "FREE",
@@ -485,6 +504,9 @@ class AccountService:
             "delivery_mode": self.email_adapter.mode_name,
             "message": otp_res.get("message", "Account registered. Verify email with 6-digit OTP."),
         }
+        if not otp_ok:
+            res_payload["error"] = otp_res.get("error") or otp_res.get("message") or "Email OTP delivery failed."
+        return True, res_payload
 
     def send_otp(
         self,
@@ -533,12 +555,15 @@ class AccountService:
             conn.commit()
 
         sent, msg = self.email_adapter.send_otp_email(clean_email, otp_code, purpose)
-        return sent, {
+        payload: Dict[str, Any] = {
             "message": msg,
             "expires_in_seconds": OTP_EXPIRY_SECONDS,
             "cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
             "delivery_mode": self.email_adapter.mode_name,
         }
+        if not sent:
+            payload["error"] = msg
+        return sent, payload
 
     def verify_otp(
         self,

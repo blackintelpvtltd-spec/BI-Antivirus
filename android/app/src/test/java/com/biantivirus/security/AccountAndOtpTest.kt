@@ -128,7 +128,8 @@ class AccountAndOtpTest {
                             reader.read(buf, 0, contentLen)
                         }
                         val (status, body) = when {
-                            reqLine.contains("/api/v1/auth/register") -> 201 to """{"email":"remote@example.com","plan":"FREE","message":"Registered on Free Plan"}"""
+                            reqLine.contains("/api/v1/health") -> 200 to """{"status":"ok","tls":true,"accounts_db":"ok","email_mode":"RESEND_LIVE","production_ready":true}"""
+                            reqLine.contains("/api/v1/auth/register") -> 201 to """{"email":"remote@example.com","plan":"FREE","otp_dispatched":true,"delivery_mode":"RESEND_LIVE","message":"Verification code sent via Resend."}"""
                             reqLine.contains("/api/v1/auth/otp/verify") -> 200 to """{"verified":true}"""
                             reqLine.contains("/api/v1/auth/login") -> 200 to """{"session_token":"tok_abc123","user":{"email":"remote@example.com","display_name":"RemoteUser","email_verified":true},"subscription":{"tier":"FREE"}}"""
                             reqLine.contains("/api/v1/account/profile") -> 200 to """{"email":"remote@example.com","display_name":"RemoteUser","email_verified":true,"tier":"FREE"}"""
@@ -149,6 +150,9 @@ class AccountAndOtpTest {
         try {
             val mgr = AccountManager(context = null)
             assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
+            val (healthy, healthMsg) = mgr.checkBackendHealth()
+            assertTrue(healthy)
+            assertTrue(healthMsg.contains("RESEND_LIVE"))
             assertTrue(mgr.register("remote@example.com", "StrongPass123!", "RemoteUser").success)
             assertTrue(mgr.verifyOtp("remote@example.com", "123456", "verify_email").success)
             assertTrue(mgr.login("remote@example.com", "StrongPass123!").success)

@@ -24,6 +24,11 @@ android {
         versionCode = 25
         versionName = "2.8.0"
 
+        val configuredAccountUrl = (project.findProperty("BI_ACCOUNT_API_URL") as? String
+            ?: System.getenv("BI_ACCOUNT_API_URL")
+            ?: "").trim().replace("\"", "")
+        buildConfigField("String", "BI_ACCOUNT_API_URL", "\"$configuredAccountUrl\"")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
@@ -65,6 +70,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {
