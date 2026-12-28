@@ -40,6 +40,53 @@ data class AuthActionResult(
     val qaTestOtp: String? = null
 )
 
+data class SubscriptionPlanInfo(
+    val planId: String,
+    val name: String,
+    val tier: String,
+    val active: Boolean,
+    val pricingConfirmed: Boolean,
+    val priceDisplay: String?,
+    val billingPeriod: String?
+)
+
+data class SubscriptionStateResult(
+    val success: Boolean,
+    val status: String = "FREE", // FREE, PENDING, ACTIVE, PAST_DUE, CANCELLED, EXPIRED
+    val tier: String = "FREE",
+    val planId: String = "free",
+    val expiresAt: Double = 0.0,
+    val cancelAtPeriodEnd: Boolean = false,
+    val renewalReminderDue: Boolean = false,
+    val message: String = ""
+)
+
+data class RazorpayOrderResult(
+    val success: Boolean,
+    val orderId: String = "",
+    val amountPaise: Int = 0,
+    val currency: String = "INR",
+    val keyId: String = "",
+    val message: String = ""
+)
+
+data class PaymentHistoryItem(
+    val orderId: String,
+    val paymentId: String,
+    val planId: String,
+    val amountPaise: Int,
+    val currency: String,
+    val method: String,
+    val status: String,
+    val createdAt: Double
+)
+
+data class PaymentHistoryResult(
+    val success: Boolean,
+    val items: List<PaymentHistoryItem> = emptyList(),
+    val message: String = ""
+)
+
 /**
  * Phase D & F: Secure Account, 6-digit Email OTP, Session, and Subscription Entitlement Manager.
  * - Passwords hashed with PBKDF2-HMAC-SHA256 (200,000 iterations + per-user random salt).
@@ -515,6 +562,143 @@ class AccountManager(
         putStr(KEY_REMOTE_SESSION_TOKEN, "")
         putStr(KEY_SESSION_HASH, "")
         putBool(KEY_SIGNED_IN, false)
+    }
+
+    fun fetchSubscriptionPlans(): Pair<Boolean, List<SubscriptionPlanInfo>> {
+        if (getBackendBaseUrl().isBlank()) {
+            return false to listOf(
+                SubscriptionPlanInfo("free", "BI Antivirus Free Plan", "FREE", active = true, pricingConfirmed = true, priceDisplay = "₹0", billingPeriod = "forever"),
+                SubscriptionPlanInfo("premium_monthly", "BI Antivirus Premium (Monthly)", "PREMIUM", active = false, pricingConfirmed = false, priceDisplay = "Pending owner confirmation (Proposed ₹99/month)", billingPeriod = "monthly"),
+                SubscriptionPlanInfo("premium_yearly", "BI Antivirus Premium (Yearly)", "PREMIUM", active = false, pricingConfirmed = false, priceDisplay = "Pending owner confirmation (Proposed ₹599/year)", billingPeriod = "yearly")
+            )
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/subscriptions/plans")
+        if (code !in 200..299) return false to emptyList()
+        val arr = json.optJSONArray("plans") ?: return true to emptyList()
+        val out = mutableListOf<SubscriptionPlanInfo>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            out.add(
+                SubscriptionPlanInfo(
+                    planId = obj.optString("plan_id", ""),
+                    name = obj.optString("name", ""),
+                    tier = obj.optString("tier", "FREE"),
+                    active = obj.optBoolean("active", false),
+                    pricingConfirmed = obj.optBoolean("pricing_confirmed", false),
+                    priceDisplay = if (obj.isNull("price_display")) null else obj.optString("price_display"),
+                    billingPeriod = if (obj.isNull("billing_period")) null else obj.optString("billing_period")
+                )
+            )
+        }
+        return true to out
+    }
+
+    fun fetchSubscriptionState(): SubscriptionStateResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return SubscriptionStateResult(
+                success = false,
+                status = "FREE",
+                tier = getStr(KEY_PLAN_TIER, Edition.FREE.name),
+                message = "Sign in with a configured backend to sync live subscription status."
+            )
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/subscriptions/status", bearerToken = tok)
+        if (code !in 200..299) {
+            return SubscriptionStateResult(false, message = json.optString("error", "Unable to fetch subscription status."))
+        }
+        val tier = json.optString("tier", "FREE")
+        putStr(KEY_PLAN_TIER, tier)
+        return SubscriptionStateResult(
+            success = true,
+            status = json.optString("status", "FREE"),
+            tier = tier,
+            planId = json.optString("plan_id", "free"),
+            expiresAt = json.optDouble("expires_at", 0.0),
+            cancelAtPeriodEnd = json.optBoolean("cancel_at_period_end", false),
+            renewalReminderDue = json.optBoolean("renewal_reminder_due", false),
+            message = "Subscription status synced."
+        )
+    }
+
+    fun createRazorpayOrder(planId: String, method: String = "upi"): RazorpayOrderResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return RazorpayOrderResult(false, message = "Sign in with a configured HTTPS backend before starting checkout.")
+        }
+        val body = JSONObject().put("plan_id", planId).put("method", method)
+        val (code, json) = httpJsonRequest("POST", "/api/v1/payments/razorpay/order", body, bearerToken = tok)
+        if (code !in 200..299) {
+            return RazorpayOrderResult(false, message = json.optString("error", "Unable to create Razorpay order."))
+        }
+        return RazorpayOrderResult(
+            success = true,
+            orderId = json.optString("order_id", ""),
+            amountPaise = json.optInt("amount_paise", 0),
+            currency = json.optString("currency", "INR"),
+            keyId = json.optString("key_id", ""),
+            message = "Order created."
+        )
+    }
+
+    fun verifyRazorpayPayment(orderId: String, paymentId: String, signature: String): AuthActionResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return AuthActionResult(false, "Sign in with a configured HTTPS backend to verify payment.")
+        }
+        val body = JSONObject()
+            .put("order_id", orderId)
+            .put("payment_id", paymentId)
+            .put("signature", signature)
+        val (code, json) = httpJsonRequest("POST", "/api/v1/payments/razorpay/verify", body, bearerToken = tok)
+        return if (code in 200..299) {
+            putStr(KEY_PLAN_TIER, Edition.PREMIUM.name)
+            AuthActionResult(true, json.optString("message", "Premium subscription activated."))
+        } else {
+            AuthActionResult(false, json.optString("error", "Payment verification failed."))
+        }
+    }
+
+    fun cancelSubscription(): AuthActionResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return AuthActionResult(false, "Sign in with a configured HTTPS backend to manage cancellation.")
+        }
+        val (code, json) = httpJsonRequest("POST", "/api/v1/subscriptions/cancel", JSONObject(), bearerToken = tok)
+        return if (code in 200..299) {
+            AuthActionResult(true, json.optString("message", "Subscription cancelled. Access remains active until period end."))
+        } else {
+            AuthActionResult(false, json.optString("error", "Cancellation failed."))
+        }
+    }
+
+    fun fetchPaymentHistory(): PaymentHistoryResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return PaymentHistoryResult(false, emptyList(), "Sign in with a configured HTTPS backend to view payment history.")
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/payments/history", bearerToken = tok)
+        if (code !in 200..299) {
+            return PaymentHistoryResult(false, emptyList(), json.optString("error", "Unable to fetch payment history."))
+        }
+        val arr = json.optJSONArray("payments") ?: return PaymentHistoryResult(true, emptyList())
+        val items = mutableListOf<PaymentHistoryItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            items.add(
+                PaymentHistoryItem(
+                    orderId = obj.optString("order_id", ""),
+                    paymentId = obj.optString("payment_id", ""),
+                    planId = obj.optString("plan_id", ""),
+                    amountPaise = obj.optInt("amount_paise", 0),
+                    currency = obj.optString("currency", "INR"),
+                    method = obj.optString("method", ""),
+                    status = obj.optString("status", ""),
+                    createdAt = obj.optDouble("created_at", 0.0)
+                )
+            )
+        }
+        return PaymentHistoryResult(true, items)
     }
 
     private fun randomHex(byteCount: Int): String {

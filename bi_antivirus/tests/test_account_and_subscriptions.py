@@ -348,6 +348,287 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertIn("error", reg_res)
         self.assertIn("not configured", reg_res["error"].lower())
 
+    def test_v2_to_v3_migration_preserves_existing_records(self):
+        import sqlite3
+
+        v2_db_path = self.tmp_path / "v2_accounts.db"
+        conn = sqlite3.connect(str(v2_db_path))
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE schema_meta (version INTEGER PRIMARY KEY);
+                INSERT INTO schema_meta(version) VALUES (2);
+                CREATE TABLE users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    password_salt TEXT NOT NULL,
+                    email_verified INTEGER NOT NULL DEFAULT 0,
+                    failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+                    locked_until REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    recovery_version INTEGER NOT NULL DEFAULT 1
+                );
+                INSERT INTO users(email, display_name, password_hash, password_salt, email_verified, created_at, updated_at)
+                VALUES ('legacy@example.com', 'Legacy', 'h', 's', 1, 100.0, 100.0);
+                CREATE TABLE email_otps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL,
+                    purpose TEXT NOT NULL,
+                    otp_hash TEXT NOT NULL,
+                    otp_salt TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    sent_at REAL NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 5,
+                    consumed INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    expires_at REAL NOT NULL,
+                    created_at REAL NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE subscriptions (
+                    user_id INTEGER PRIMARY KEY,
+                    plan_id TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    license_token_hash TEXT NOT NULL DEFAULT '',
+                    activated_at REAL NOT NULL,
+                    expires_at REAL NOT NULL DEFAULT 0
+                );
+                INSERT INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at)
+                VALUES (1, 'free', 'FREE', 'ACTIVE', 100.0, 0);
+                CREATE TABLE account_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE rate_limits (
+                    bucket_key TEXT PRIMARY KEY,
+                    count INTEGER NOT NULL,
+                    window_start REAL NOT NULL
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        migrated_db = AccountDatabase(v2_db_path)
+        self.assertEqual(3, migrated_db.SCHEMA_VERSION)
+        with migrated_db._connect() as mconn:
+            ver = mconn.execute("SELECT MAX(version) FROM schema_meta").fetchone()[0]
+            self.assertEqual(3, ver)
+            u = mconn.execute("SELECT email, account_status FROM users WHERE email = 'legacy@example.com'").fetchone()
+            self.assertIsNotNone(u)
+            self.assertEqual("ACTIVE", u["account_status"])
+            tables = {r[0] for r in mconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            for expected in ("payments", "webhook_events", "subscription_events", "admin_plan_configs"):
+                self.assertIn(expected, tables)
+
+    def test_subscription_6_states_razorpay_checkout_webhooks_and_cancel(self):
+        import hashlib
+        import hmac
+        import json
+        from unittest.mock import MagicMock, patch
+        from bi_antivirus.backend.subscription_payment_service import RazorpayAdapter, SubscriptionPaymentService
+
+        rzp = RazorpayAdapter(key_id="rzp_test_123", key_secret="rzp_secret_123", webhook_secret="wh_secret_123")
+        sub_svc = SubscriptionPaymentService(self.svc, razorpay=rzp)
+
+        t0 = 1_700_010_000.0
+        self.svc.register("buyer@example.com", "StrongPass123!", now_ts=t0)
+        self.svc.verify_otp("buyer@example.com", self.mock_email.sent_messages[-1]["otp_code"], now_ts=t0 + 2)
+        _, login_res = self.svc.login("buyer@example.com", "StrongPass123!", now_ts=t0 + 5)
+        tok = login_res["session_token"]
+
+        # 1. Default FREE state & unconfirmed pricing cannot start checkout
+        ok_st, st = sub_svc.get_user_subscription_state(tok, now_ts=t0 + 10)
+        self.assertTrue(ok_st)
+        self.assertEqual("FREE", st["status"])
+
+        ok_ord_blocked, ord_blocked = sub_svc.create_razorpay_order(tok, "premium_monthly", "upi", now_ts=t0 + 12)
+        self.assertFalse(ok_ord_blocked)
+        self.assertIn("inactive", ord_blocked["error"].lower())
+
+        # 2. Admin configures & confirms plan pricing
+        cfg_res = sub_svc.admin_configure_plan("premium_monthly", "BI Premium Monthly", 9900, "monthly", active=True, pricing_confirmed=True, admin_username="secadmin")
+        self.assertTrue(cfg_res["active"])
+
+        # 3. Create Razorpay order (mock Razorpay HTTP API)
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps({"id": "order_test_001", "amount": 9900, "currency": "INR"}).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            ok_ord, ord_res = sub_svc.create_razorpay_order(tok, "premium_monthly", "upi", now_ts=t0 + 20)
+        self.assertTrue(ok_ord)
+        self.assertEqual("order_test_001", ord_res["order_id"])
+
+        # 4. Checkout signature verification -> ACTIVE
+        bad_verify, _ = sub_svc.verify_razorpay_checkout(tok, "order_test_001", "pay_test_001", "bad_sig", now_ts=t0 + 25)
+        self.assertFalse(bad_verify)
+
+        good_sig = hmac.new(b"rzp_secret_123", b"order_test_001|pay_test_001", hashlib.sha256).hexdigest()
+        ok_verify, ver_res = sub_svc.verify_razorpay_checkout(tok, "order_test_001", "pay_test_001", good_sig, now_ts=t0 + 30)
+        self.assertTrue(ok_verify)
+        self.assertEqual("ACTIVE", ver_res["status"])
+        self.assertEqual("PREMIUM", ver_res["tier"])
+
+        # 5. Cancel preserves access until expires_at (CANCELLED state)
+        ok_can, can_res = sub_svc.cancel_user_subscription(tok, now_ts=t0 + 40)
+        self.assertTrue(ok_can)
+        self.assertEqual("CANCELLED", can_res["status"])
+        self.assertTrue(can_res["cancel_at_period_end"])
+        _, st_can = sub_svc.get_user_subscription_state(tok, now_ts=t0 + 50)
+        self.assertEqual("CANCELLED", st_can["status"])
+        self.assertEqual("PREMIUM", st_can["tier"])
+
+        # 6. Payment history
+        ok_hist, hist_list = sub_svc.get_user_payment_history(tok, now_ts=t0 + 55)
+        self.assertTrue(ok_hist)
+        self.assertEqual(1, len(hist_list))
+        self.assertEqual("PAID", hist_list[0]["status"])
+
+        # 7. Webhook duplicate protection + payment.failed (PAST_DUE -> EXPIRED) + refund.processed
+        fail_payload = json.dumps({
+            "id": "evt_fail_001",
+            "event": "payment.failed",
+            "payload": {"payment": {"entity": {"order_id": "order_test_001", "id": "pay_test_001"}}},
+        }).encode("utf-8")
+        fail_sig = hmac.new(b"wh_secret_123", fail_payload, hashlib.sha256).hexdigest()
+        ok_wh1, wh1 = sub_svc.process_razorpay_webhook(fail_payload, fail_sig, now_ts=t0 + 60)
+        self.assertTrue(ok_wh1)
+        self.assertEqual("PAST_DUE", wh1["status"])
+
+        # Duplicate event_id is ignored
+        ok_dup, dup_res = sub_svc.process_razorpay_webhook(fail_payload, fail_sig, now_ts=t0 + 61)
+        self.assertTrue(ok_dup)
+        self.assertTrue(dup_res.get("duplicate"))
+
+        # Grace period check -> EXPIRED after grace_until
+        _, st_past = sub_svc.get_user_subscription_state(tok, now_ts=t0 + 70)
+        self.assertEqual("PAST_DUE", st_past["status"])
+        _, st_exp = sub_svc.get_user_subscription_state(tok, now_ts=t0 + (4 * 86400))
+        self.assertEqual("EXPIRED", st_exp["status"])
+        self.assertEqual("FREE", st_exp["tier"])
+
+        # Refund webhook
+        ref_payload = json.dumps({
+            "id": "evt_ref_001",
+            "event": "refund.processed",
+            "payload": {"payment": {"entity": {"order_id": "order_test_001", "id": "pay_test_001"}}},
+        }).encode("utf-8")
+        ref_sig = hmac.new(b"wh_secret_123", ref_payload, hashlib.sha256).hexdigest()
+        ok_ref, ref_res = sub_svc.process_razorpay_webhook(ref_payload, ref_sig, now_ts=t0 + 80)
+        self.assertTrue(ok_ref)
+        self.assertEqual("EXPIRED", ref_res["status"])
+
+    def test_admin_routes_and_razorpay_https_endpoints(self):
+        import datetime
+        import ipaddress
+        import json
+        import ssl
+        import urllib.error
+        import urllib.request
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        from bi_antivirus.backend.security import compute_totp
+        from bi_antivirus.backend.update_server import CentralUpdateBackend, CentralUpdateHTTPSServer
+
+        cert_path = self.tmp_path / "srv.crt"
+        key_path = self.tmp_path / "srv.key"
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(priv.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now_dt - datetime.timedelta(minutes=5))
+            .not_valid_after(now_dt + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .sign(priv, hashes.SHA256())
+        )
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(
+            priv.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+
+        backend = CentralUpdateBackend(backend_dir=self.tmp_path / "admin_backend")
+        backend.accounts.email_adapter = self.mock_email
+        admin_info = backend.auth.create_admin("secadmin", "AdminStrongPass99!", role="SUPER_ADMIN")
+        totp_secret = admin_info["totp_secret"]
+        ok_login, challenge = backend.auth.begin_login("secadmin", "AdminStrongPass99!")
+        self.assertTrue(ok_login)
+        ok_2fa, sess = backend.auth.complete_2fa(challenge["challenge_token"], totp_code=compute_totp(totp_secret))
+        self.assertTrue(ok_2fa)
+        admin_token = sess["session_token"]
+
+        srv = CentralUpdateHTTPSServer(backend, cert_path, key_path, host="127.0.0.1", port=0)
+        port = srv.start()
+        ssl_ctx = ssl._create_unverified_context()
+        try:
+            # 1. Admin route without token -> 403
+            req_unauth = urllib.request.Request(f"https://127.0.0.1:{port}/api/v1/admin/users", method="GET")
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(req_unauth, context=ssl_ctx, timeout=5)
+            self.assertEqual(403, ctx_err.exception.code)
+
+            # 2. Register user, verify, then suspend via Admin API
+            backend.accounts.register("target@example.com", "StrongPass123!")
+            backend.accounts.verify_otp("target@example.com", self.mock_email.sent_messages[-1]["otp_code"])
+
+            req_users = urllib.request.Request(
+                f"https://127.0.0.1:{port}/api/v1/admin/users",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req_users, context=ssl_ctx, timeout=5) as r:
+                users_data = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(1, len(users_data["users"]))
+
+            susp_body = json.dumps({"email": "target@example.com", "status": "SUSPENDED"}).encode("utf-8")
+            req_susp = urllib.request.Request(
+                f"https://127.0.0.1:{port}/api/v1/admin/users/status",
+                data=susp_body,
+                headers={"Authorization": f"Bearer {admin_token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_susp, context=ssl_ctx, timeout=5) as r:
+                self.assertEqual(200, r.status)
+
+            ok_login_susp, err_susp = backend.accounts.login("target@example.com", "StrongPass123!")
+            self.assertFalse(ok_login_susp)
+            self.assertIn("suspended", err_susp["error"].lower())
+
+            # 3. Webhook with invalid signature -> 400
+            req_wh = urllib.request.Request(
+                f"https://127.0.0.1:{port}/api/v1/payments/razorpay/webhook",
+                data=b'{"id":"evt_x"}',
+                headers={"X-Razorpay-Signature": "invalid", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as wh_err:
+                urllib.request.urlopen(req_wh, context=ssl_ctx, timeout=5)
+            self.assertEqual(400, wh_err.exception.code)
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

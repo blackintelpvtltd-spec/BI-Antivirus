@@ -175,4 +175,82 @@ class AccountAndOtpTest {
         assertFalse(downRes.success)
         assertTrue(downRes.message.contains("Network unavailable", ignoreCase = true))
     }
+
+    @Test
+    fun subscriptionStatusCancelAndPaymentHistoryViaHttp() {
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val serverThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    val reader = sock.getInputStream().bufferedReader()
+                    val reqLine = reader.readLine() ?: ""
+                    var contentLen = 0
+                    while (true) {
+                        val h = reader.readLine() ?: break
+                        if (h.isEmpty()) break
+                        if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLen = h.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) {
+                        val buf = CharArray(contentLen)
+                        reader.read(buf, 0, contentLen)
+                    }
+                    val (code, body) = when {
+                        reqLine.contains("/api/v1/auth/login") -> 200 to """{"session_token":"tok_sub_1","user":{"email":"sub@example.com","tier":"FREE"}}"""
+                        reqLine.contains("/api/v1/subscriptions/plans") -> 200 to """{"plans":[{"plan_id":"premium_monthly","name":"BI Premium","tier":"PREMIUM","active":true,"pricing_confirmed":true,"price_display":"₹99/month","billing_period":"monthly"}]}"""
+                        reqLine.contains("/api/v1/subscriptions/status") -> 200 to """{"status":"ACTIVE","tier":"PREMIUM","plan_id":"premium_monthly","expires_at":1700500000.0,"cancel_at_period_end":false,"renewal_reminder_due":false}"""
+                        reqLine.contains("/api/v1/payments/razorpay/order") -> 200 to """{"order_id":"order_123","amount_paise":9900,"currency":"INR","key_id":"rzp_test_1"}"""
+                        reqLine.contains("/api/v1/payments/razorpay/verify") -> 200 to """{"status":"ACTIVE","tier":"PREMIUM","message":"Premium activated."}"""
+                        reqLine.contains("/api/v1/subscriptions/cancel") -> 200 to """{"status":"CANCELLED","cancel_at_period_end":true,"message":"Cancelled at period end."}"""
+                        reqLine.contains("/api/v1/payments/history") -> 200 to """{"payments":[{"order_id":"order_123","payment_id":"pay_123","plan_id":"premium_monthly","amount_paise":9900,"currency":"INR","method":"upi","status":"CAPTURED","created_at":1700000000.0}]}"""
+                        else -> 404 to """{"error":"not found"}"""
+                    }
+                    val resp = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val mgr = AccountManager(context = null)
+            assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
+            assertTrue(mgr.login("sub@example.com", "StrongPass123!").success)
+
+            val (okPlans, plans) = mgr.fetchSubscriptionPlans()
+            assertTrue(okPlans)
+            assertEquals(1, plans.size)
+            assertEquals("premium_monthly", plans[0].planId)
+
+            val order = mgr.createRazorpayOrder("premium_monthly", "upi")
+            assertTrue(order.success)
+            assertEquals("order_123", order.orderId)
+
+            val verify = mgr.verifyRazorpayPayment("order_123", "pay_123", "sig_123")
+            assertTrue(verify.success)
+
+            val st = mgr.fetchSubscriptionState()
+            assertTrue(st.success)
+            assertEquals("ACTIVE", st.status)
+
+            val hist = mgr.fetchPaymentHistory()
+            assertTrue(hist.success)
+            assertEquals(1, hist.items.size)
+            assertEquals("CAPTURED", hist.items[0].status)
+
+            val can = mgr.cancelSubscription()
+            assertTrue(can.success)
+        } finally {
+            running.set(false)
+            try { server.close() } catch (_: Throwable) {}
+        }
+    }
 }

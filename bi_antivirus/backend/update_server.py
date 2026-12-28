@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from bi_antivirus.backend.account_service import AccountDatabase, AccountService
+from bi_antivirus.backend.subscription_payment_service import SubscriptionPaymentService
 from bi_antivirus.backend.security import (
     AdminAuth2FAManager,
     Ed25519PackageSigner,
@@ -344,6 +345,7 @@ class CentralUpdateBackend:
         self.auth = AdminAuth2FAManager(store=self.store, auth_state_path=self.backend_dir / "admins.enc.json")
         self.db = CentralUpdateDatabase(db_path=self.backend_dir / "central_updates.db", store=self.store)
         self.accounts = AccountService(db=AccountDatabase(db_path=self.backend_dir / "accounts.db"))
+        self.subscriptions = SubscriptionPaymentService(self.accounts)
 
     def get_public_keys_pem(self) -> List[str]:
         return self.signer.get_trusted_public_keys_pem()
@@ -658,11 +660,16 @@ class CentralUpdateHTTPSServer:
             def do_OPTIONS(self) -> None:
                 self._send_json(204, {})
 
-            def _read_json(self) -> Dict[str, Any]:
+            def _read_raw(self) -> bytes:
                 length = int(self.headers.get("Content-Length", "0"))
                 if length <= 0 or length > 2 * 1024 * 1024:
+                    return b""
+                return self.rfile.read(length)
+
+            def _read_json(self) -> Dict[str, Any]:
+                raw = self._read_raw()
+                if not raw:
                     return {}
-                raw = self.rfile.read(length)
                 return json.loads(raw.decode("utf-8"))
 
             def _bearer_token(self) -> str:
@@ -699,10 +706,22 @@ class CentralUpdateHTTPSServer:
                         else:
                             self._send_json(200, prof)
                     elif path == "/api/v1/subscriptions/plans":
-                        self._send_json(200, {"plans": backend_ref.accounts.get_plan_catalog()})
+                        self._send_json(200, {"plans": backend_ref.subscriptions.get_configurable_plans()})
                     elif path == "/api/v1/subscriptions/status":
-                        ok, res = backend_ref.accounts.verify_server_entitlement(self._bearer_token())
+                        ok, res = backend_ref.subscriptions.get_user_subscription_state(self._bearer_token())
                         self._send_json(200 if ok else 401, res)
+                    elif path == "/api/v1/payments/history":
+                        ok, res = backend_ref.subscriptions.get_user_payment_history(self._bearer_token())
+                        self._send_json(200 if ok else 401, {"payments": res} if ok else {"error": "Authentication required."})
+                    elif path == "/api/v1/admin/users":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, {"users": backend_ref.subscriptions.admin_list_users()})
+                    elif path == "/api/v1/admin/payments":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, {"payments": backend_ref.subscriptions.admin_list_payments()})
+                    elif path == "/api/v1/admin/subscription-events":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, {"events": backend_ref.subscriptions.admin_list_subscription_events()})
                     else:
                         self._send_json(404, {"error": "Not found"})
                 except PermissionError as e:
@@ -713,6 +732,13 @@ class CentralUpdateHTTPSServer:
             def do_POST(self) -> None:
                 path = urlparse(self.path).path
                 try:
+                    if path == "/api/v1/payments/razorpay/webhook":
+                        raw_body = self._read_raw()
+                        sig = self.headers.get("X-Razorpay-Signature", "")
+                        evt_id = self.headers.get("X-Razorpay-Event-Id") or None
+                        ok, res = backend_ref.subscriptions.process_razorpay_webhook(raw_body, sig, event_id=evt_id)
+                        self._send_json(200 if ok else 400, res)
+                        return
                     data = self._read_json()
                     if path == "/api/v1/updates/check":
                         res = backend_ref.check_for_updates(
@@ -792,6 +818,45 @@ class CentralUpdateHTTPSServer:
                         ok, res = backend_ref.accounts.verify_server_entitlement(
                             session_token=self._bearer_token(),
                             license_token=data.get("license_token"),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/subscriptions/cancel":
+                        ok, res = backend_ref.subscriptions.cancel_user_subscription(self._bearer_token())
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/payments/razorpay/order":
+                        ok, res = backend_ref.subscriptions.create_razorpay_order(
+                            session_token=self._bearer_token(),
+                            plan_id=data.get("plan_id", ""),
+                            method=data.get("method", "upi"),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/payments/razorpay/verify":
+                        ok, res = backend_ref.subscriptions.verify_razorpay_checkout(
+                            session_token=self._bearer_token(),
+                            order_id=data.get("order_id", ""),
+                            payment_id=data.get("payment_id", ""),
+                            signature=data.get("signature", ""),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/admin/plans/configure":
+                        sess = backend_ref._require_admin(self._bearer_token(), roles=["SUPER_ADMIN", "SEC_OPS"])
+                        res = backend_ref.subscriptions.admin_configure_plan(
+                            plan_id=data.get("plan_id", ""),
+                            name=data.get("name", ""),
+                            price_paise=int(data.get("price_paise", 0)),
+                            billing_period=data.get("billing_period", "monthly"),
+                            active=bool(data.get("active", False)),
+                            pricing_confirmed=bool(data.get("pricing_confirmed", False)),
+                            admin_username=sess.get("username", "admin"),
+                        )
+                        self._send_json(200, res)
+                    elif path == "/api/v1/admin/users/status":
+                        sess = backend_ref._require_admin(self._bearer_token(), roles=["SUPER_ADMIN", "SEC_OPS"])
+                        ok, res = backend_ref.subscriptions.admin_set_account_status(
+                            email=data.get("email", ""),
+                            status=data.get("status", "ACTIVE"),
+                            reason=data.get("reason", "Admin update"),
+                            admin_username=sess.get("username", "admin"),
                         )
                         self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/admin/publish":

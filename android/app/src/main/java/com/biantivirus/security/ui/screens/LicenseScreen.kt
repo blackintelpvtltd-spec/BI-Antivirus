@@ -20,20 +20,50 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.biantivirus.security.core.AccountManager
 import com.biantivirus.security.core.Edition
 import com.biantivirus.security.core.LicenseStatusSummary
+import com.biantivirus.security.core.PaymentHistoryItem
+import com.biantivirus.security.core.SubscriptionPlanInfo
+import com.biantivirus.security.core.SubscriptionStateResult
 import com.biantivirus.security.ui.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun LicenseScreen(
     status: LicenseStatusSummary,
     onActivateKey: (String) -> Pair<Boolean, String>,
     onDeactivate: () -> Unit,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    accountManager: AccountManager? = null
 ) {
     val scrollState = rememberScrollState()
     var keyInput by remember { mutableStateOf("") }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val acctMgr = remember(context, accountManager) { accountManager ?: AccountManager(context) }
+
+    var subState by remember { mutableStateOf(SubscriptionStateResult(false)) }
+    var plans by remember { mutableStateOf<List<SubscriptionPlanInfo>>(emptyList()) }
+    var history by remember { mutableStateOf<List<PaymentHistoryItem>>(emptyList()) }
+    var selectedMethod by remember { mutableStateOf("upi") }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val (_, p) = acctMgr.fetchSubscriptionPlans()
+            val s = acctMgr.fetchSubscriptionState()
+            val h = acctMgr.fetchPaymentHistory()
+            plans = p
+            subState = s
+            history = h.items
+        }
+    }
 
     val isPremium = status.isPremium
     val badgeColor = if (isPremium) StatusSafe else GoldAccent
@@ -259,7 +289,7 @@ fun LicenseScreen(
                             Text("Activate Key", fontSize = 13.sp)
                         }
 
-                        if (isPremium) {
+                            if (isPremium) {
                             OutlinedButton(
                                 onClick = {
                                     onDeactivate()
@@ -270,6 +300,146 @@ fun LicenseScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("Deactivate", fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // Subscription & Razorpay UPI/Card Checkout Card
+            Text(
+                text = "SUBSCRIPTION & BILLING",
+                color = TextSecondary,
+                fontSize = 12.sp,
+                style = MaterialTheme.typography.labelMedium
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BgCard)
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                    .padding(16.dp)
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Account Plan State: ${subState.status}", color = GoldAccent, fontSize = 14.sp, style = MaterialTheme.typography.titleSmall)
+                            if (subState.expiresAt > 0.0) {
+                                val fmt = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date((subState.expiresAt * 1000.0).toLong()))
+                                Text(
+                                    text = if (subState.cancelAtPeriodEnd) "Cancels at period end ($fmt)" else "Renews / Expires: $fmt",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            if (subState.renewalReminderDue) {
+                                Text("Renewal reminder: expires within 7 days", color = GoldAccent, fontSize = 11.sp)
+                            }
+                        }
+                        if (subState.status == "ACTIVE" && !subState.cancelAtPeriodEnd) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) { acctMgr.cancelSubscription() }
+                                        statusMessage = res.message
+                                        if (res.success) {
+                                            subState = withContext(Dispatchers.IO) { acctMgr.fetchSubscriptionState() }
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusThreat)
+                            ) {
+                                Text("Cancel", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = selectedMethod == "upi",
+                            onClick = { selectedMethod = "upi" },
+                            label = { Text("UPI", fontSize = 12.sp) }
+                        )
+                        FilterChip(
+                            selected = selectedMethod == "card",
+                            onClick = { selectedMethod = "card" },
+                            label = { Text("Card", fontSize = 12.sp) }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    plans.filter { it.tier == "PREMIUM" }.forEach { plan ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(plan.name, color = TextPrimary, fontSize = 13.sp)
+                                Text(
+                                    text = plan.priceDisplay ?: "Pricing pending owner confirmation",
+                                    color = if (plan.pricingConfirmed) GoldAccent else TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        val order = withContext(Dispatchers.IO) {
+                                            acctMgr.createRazorpayOrder(plan.planId, selectedMethod)
+                                        }
+                                        statusMessage = if (order.success) {
+                                            "Razorpay order ${order.orderId} ready (${order.currency} ${order.amountPaise / 100.0})."
+                                        } else {
+                                            order.message
+                                        }
+                                    }
+                                },
+                                enabled = plan.active && plan.pricingConfirmed,
+                                colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(if (plan.active && plan.pricingConfirmed) "Subscribe" else "Pending", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    statusMessage?.let { msg ->
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(msg, color = GoldAccent, fontSize = 11.sp)
+                    }
+
+                    if (history.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = BorderSubtle)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("Recent Transactions", color = TextSecondary, fontSize = 11.sp)
+                        history.take(5).forEach { item ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("${item.planId} (${item.method.uppercase()})", color = TextPrimary, fontSize = 11.sp)
+                                Text("${item.currency} ${item.amountPaise / 100.0} - ${item.status}", color = GoldAccent, fontSize = 11.sp)
                             }
                         }
                     }

@@ -229,7 +229,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -314,6 +314,59 @@ class AccountDatabase:
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
                 if "recovery_version" not in cols:
                     conn.execute("ALTER TABLE users ADD COLUMN recovery_version INTEGER NOT NULL DEFAULT 1")
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (2,))
+            if current < 3:
+                # Non-destructive v2 -> v3 migration: subscription lifecycle, Razorpay payments, webhooks, admin config
+                user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+                if "account_status" not in user_cols:
+                    conn.execute("ALTER TABLE users ADD COLUMN account_status TEXT NOT NULL DEFAULT 'ACTIVE'")
+                sub_cols = {r["name"] for r in conn.execute("PRAGMA table_info(subscriptions)").fetchall()}
+                if "cancel_at_period_end" not in sub_cols:
+                    conn.execute("ALTER TABLE subscriptions ADD COLUMN cancel_at_period_end INTEGER NOT NULL DEFAULT 0")
+                if "grace_until" not in sub_cols:
+                    conn.execute("ALTER TABLE subscriptions ADD COLUMN grace_until REAL NOT NULL DEFAULT 0")
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS payments (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        order_id TEXT UNIQUE NOT NULL,
+                        payment_id TEXT DEFAULT '',
+                        user_id INTEGER NOT NULL,
+                        email TEXT NOT NULL,
+                        plan_id TEXT NOT NULL,
+                        amount_paise INTEGER NOT NULL,
+                        currency TEXT NOT NULL DEFAULT 'INR',
+                        method TEXT NOT NULL DEFAULT 'upi',
+                        status TEXT NOT NULL,
+                        receipt_id TEXT DEFAULT '',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS webhook_events (
+                        event_id TEXT PRIMARY KEY,
+                        event_type TEXT NOT NULL,
+                        processed_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS subscription_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        email TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        details TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS admin_plan_configs (
+                        plan_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        price_paise INTEGER NOT NULL,
+                        billing_period TEXT NOT NULL,
+                        active INTEGER NOT NULL DEFAULT 0,
+                        pricing_confirmed INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
                 conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
             conn.commit()
 
@@ -637,6 +690,11 @@ class AccountService:
             user = conn.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
             if not user:
                 return False, {"error": "Invalid email or password."}
+
+            if "account_status" in user.keys() and str(user["account_status"]).upper() == "SUSPENDED":
+                self._audit(conn, clean_email, "LOGIN_BLOCKED_SUSPENDED", "Suspended account attempted sign-in", now)
+                conn.commit()
+                return False, {"error": "This account has been suspended by an administrator."}
 
             if float(user["locked_until"]) > now:
                 rem = int(float(user["locked_until"]) - now) + 1
