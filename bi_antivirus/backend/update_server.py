@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import secrets
 import sqlite3
 import ssl
@@ -643,9 +644,19 @@ class CentralUpdateHTTPSServer:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Cache-Control", "no-store")
+                cors_origin = os.environ.get("BI_CORS_ALLOWED_ORIGIN", "").strip()
+                if cors_origin:
+                    self.send_header("Access-Control-Allow-Origin", cors_origin)
+                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_OPTIONS(self) -> None:
+                self._send_json(204, {})
 
             def _read_json(self) -> Dict[str, Any]:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -664,7 +675,16 @@ class CentralUpdateHTTPSServer:
                 path = urlparse(self.path).path
                 try:
                     if path == "/api/v1/health":
-                        self._send_json(200, {"status": "ok", "tls": True, "service": "BI-Central-Update"})
+                        self._send_json(
+                            200,
+                            {
+                                "status": "ok",
+                                "tls": True,
+                                "service": "BI-Central-Update",
+                                "accounts_db": "ok",
+                                "email_mode": backend_ref.accounts.email_adapter.mode_name,
+                            },
+                        )
                     elif path == "/api/v1/admin/fleet":
                         res = backend_ref.get_fleet_update_status(self._bearer_token())
                         self._send_json(200, res)

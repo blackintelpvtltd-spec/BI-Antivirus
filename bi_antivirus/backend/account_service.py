@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger("bi_antivirus.backend.account_service")
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+SENDER_WITH_NAME_RE = re.compile(r"^[^<>]{1,64}\s*<[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}>$")
 OTP_EXPIRY_SECONDS = 300
 OTP_RESEND_COOLDOWN_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
@@ -54,25 +55,51 @@ class ResendEmailAdapter(EmailProviderAdapter):
         self.api_key = (api_key or os.environ.get("BI_RESEND_API_KEY", "")).strip()
         self.from_email = (from_email or os.environ.get("BI_EMAIL_FROM", "")).strip()
 
+    def is_valid_sender(self) -> bool:
+        return bool(EMAIL_RE.match(self.from_email) or SENDER_WITH_NAME_RE.match(self.from_email))
+
     def is_configured(self) -> bool:
-        return bool(self.api_key and self.from_email)
+        return bool(self.api_key and self.from_email and self.is_valid_sender())
+
+    @staticmethod
+    def build_otp_templates(otp_code: str, purpose: str) -> Tuple[str, str, str]:
+        if purpose == "password_reset":
+            subject = "BI Antivirus — Password Reset Verification Code"
+            heading = "Password Reset Verification"
+            action_note = "Use the 6-digit code below to reset your BI Antivirus account password."
+        else:
+            subject = "BI Antivirus — Verify Your Email"
+            heading = "Email Verification"
+            action_note = "Use the 6-digit code below to verify your BI Antivirus account email."
+        text_body = (
+            f"BI Antivirus — {heading}\n\n"
+            f"{action_note}\n"
+            f"Verification Code: {otp_code}\n\n"
+            f"This code expires in 5 minutes. Never share this code with anyone."
+        )
+        html_body = (
+            f"<div style='font-family:Arial,sans-serif;background:#0a0a0c;color:#ffffff;padding:24px;'>"
+            f"<h2 style='color:#d4af37;margin:0 0 12px 0;'>BI ANTIVIRUS — {heading}</h2>"
+            f"<p style='color:#cccccc;'>{action_note}</p>"
+            f"<div style='font-size:28px;font-weight:bold;letter-spacing:6px;color:#d4af37;"
+            f"background:#181a22;padding:12px 18px;display:inline-block;border-radius:8px;'>{otp_code}</div>"
+            f"<p style='color:#999999;font-size:12px;margin-top:16px;'>Expires in 5 minutes. Never share this code with anyone.</p>"
+            f"</div>"
+        )
+        return subject, text_body, html_body
 
     def send_otp_email(self, to_email: str, otp_code: str, purpose: str) -> Tuple[bool, str]:
-        if not self.is_configured():
+        if not self.api_key or not self.from_email:
             return False, "Resend credentials (BI_RESEND_API_KEY / BI_EMAIL_FROM) are not configured."
-        subject = (
-            "BI Antivirus — Verify Your Email"
-            if purpose == "verify_email"
-            else "BI Antivirus — Password Reset Verification Code"
-        )
+        if not self.is_valid_sender():
+            return False, "Invalid BI_EMAIL_FROM sender address format."
+        subject, text_body, html_body = self.build_otp_templates(otp_code, purpose)
         body = {
             "from": self.from_email,
             "to": [to_email],
             "subject": subject,
-            "text": (
-                f"Your BI Antivirus 6-digit verification code is: {otp_code}\n\n"
-                f"This code expires in 5 minutes. Never share this code with anyone."
-            ),
+            "text": text_body,
+            "html": html_body,
         }
         req = urllib.request.Request(
             "https://api.resend.com/emails",
@@ -97,6 +124,9 @@ class ResendEmailAdapter(EmailProviderAdapter):
                 if exc.code < 500 and exc.code != 429:
                     return False, f"Email provider rejected request (HTTP {exc.code})."
                 last_err = f"Email provider temporary error (HTTP {exc.code})."
+            except (TimeoutError, urllib.error.URLError) as exc:
+                logger.warning("Resend network/timeout error (attempt %d): %s", attempt + 1, type(exc).__name__)
+                last_err = "Email provider timeout or network error. Please try again later."
             except Exception as exc:
                 logger.warning("Resend delivery failed (attempt %d): %s", attempt + 1, type(exc).__name__)
                 last_err = "Email provider temporarily unavailable. Please try again later."
@@ -130,8 +160,50 @@ class PaymentProviderAdapter:
 
     mode_name: str = "TEST_MODE_UNCONFIGURED"
 
+    @staticmethod
+    def verify_webhook_signature(payload_bytes: bytes, signature_header: str, webhook_secret: str) -> bool:
+        if not webhook_secret or not signature_header:
+            return False
+        expected = hmac.new(webhook_secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        provided = signature_header.strip().lower().removeprefix("sha256=")
+        return hmac.compare_digest(expected, provided)
+
     def verify_purchase_receipt(self, user_id: int, plan_id: str, receipt_token: str) -> Tuple[bool, str]:
         return False, "Paid subscription checkout is inactive until official pricing and payment credentials are configured."
+
+
+def validate_production_env(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Validate backend production environment variables without returning secret values."""
+    src = env if env is not None else os.environ
+    master_b64 = (src.get("BI_BACKEND_MASTER_KEY") or "").strip()
+    resend_key = (src.get("BI_RESEND_API_KEY") or "").strip()
+    email_from = (src.get("BI_EMAIL_FROM") or "").strip()
+    plans_json = (src.get("BI_PREMIUM_PLANS_JSON") or "").strip()
+
+    master_ok = False
+    if master_b64:
+        try:
+            master_ok = len(base64.b64decode(master_b64)) == 32
+        except Exception:
+            master_ok = False
+
+    sender_ok = bool(email_from and (EMAIL_RE.match(email_from) or SENDER_WITH_NAME_RE.match(email_from)))
+    resend_ok = bool(resend_key and sender_ok)
+    plans_ok = False
+    if plans_json:
+        try:
+            parsed = json.loads(plans_json)
+            plans_ok = isinstance(parsed, list)
+        except Exception:
+            plans_ok = False
+
+    return {
+        "master_key_configured": master_ok,
+        "resend_configured": resend_ok,
+        "sender_valid": sender_ok,
+        "premium_plans_configured": plans_ok,
+        "production_ready": master_ok and resend_ok,
+    }
 
 
 @dataclass
@@ -667,6 +739,54 @@ class AccountService:
             conn.commit()
         return True, {"reset": True, "message": "Password updated. Please sign in with your new password."}
 
+    def activate_subscription(
+        self,
+        email: str,
+        plan_id: str,
+        tier: str = "PREMIUM",
+        expires_at: float = 0.0,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Activate a configured subscription only when an active plan exists in the catalog."""
+        clean_email = self._normalize_email(email)
+        catalog = {p["plan_id"]: p for p in self.get_plan_catalog()}
+        plan = catalog.get(plan_id)
+        if not plan or not plan.get("active"):
+            return False, {"error": "Selected subscription plan is not active."}
+        now = now_ts if now_ts is not None else time.time()
+        with self.db._lock, self.db._connect() as conn:
+            user = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if not user:
+                return False, {"error": "Account not found."}
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at)
+                VALUES (?, ?, ?, 'ACTIVE', ?, ?)
+                """,
+                (user["id"], plan_id, tier.upper(), now, expires_at),
+            )
+            self._audit(conn, clean_email, "SUBSCRIPTION_ACTIVATED", f"plan={plan_id} tier={tier}", now)
+            conn.commit()
+        return True, {"plan_id": plan_id, "tier": tier.upper(), "status": "ACTIVE", "expires_at": expires_at}
+
+    def cancel_subscription(self, email: str, now_ts: Optional[float] = None) -> Tuple[bool, Dict[str, Any]]:
+        clean_email = self._normalize_email(email)
+        now = now_ts if now_ts is not None else time.time()
+        with self.db._lock, self.db._connect() as conn:
+            user = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if not user:
+                return False, {"error": "Account not found."}
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at)
+                VALUES (?, 'free_standard', 'FREE', 'ACTIVE', ?, 0)
+                """,
+                (user["id"], now),
+            )
+            self._audit(conn, clean_email, "SUBSCRIPTION_CANCELLED", "Reverted to Free Plan", now)
+            conn.commit()
+        return True, {"plan_id": "free_standard", "tier": "FREE", "status": "ACTIVE"}
+
     def verify_server_entitlement(
         self,
         session_token: str,
@@ -674,9 +794,32 @@ class AccountService:
         now_ts: Optional[float] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         """Server-side entitlement verification (never trusts client-side boolean flags)."""
-        profile = self.get_profile(session_token, now_ts=now_ts)
+        now = now_ts if now_ts is not None else time.time()
+        profile = self.get_profile(session_token, now_ts=now)
         if not profile:
             return False, {"error": "Valid authenticated session required."}
+
+        # Check subscription expiry in DB
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT sub.plan_id, sub.tier, sub.status, sub.expires_at, u.id AS uid
+                FROM subscriptions sub
+                JOIN users u ON u.id = sub.user_id
+                WHERE u.email = ?
+                """,
+                (profile["email"],),
+            ).fetchone()
+            if row and float(row["expires_at"]) > 0.0 and now > float(row["expires_at"]):
+                conn.execute(
+                    "UPDATE subscriptions SET plan_id = 'free_standard', tier = 'FREE', status = 'ACTIVE', expires_at = 0 WHERE user_id = ?",
+                    (row["uid"],),
+                )
+                self._audit(conn, profile["email"], "SUBSCRIPTION_EXPIRED", "Reverted expired plan to Free Plan", now)
+                conn.commit()
+                profile["tier"] = "FREE"
+                profile["plan_id"] = "free_standard"
+                profile["subscription_status"] = "ACTIVE"
 
         if license_token:
             try:

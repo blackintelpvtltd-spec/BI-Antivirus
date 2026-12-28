@@ -255,6 +255,90 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertFalse(ok_down)
         self.assertIn("network error", res_down["error"].lower())
 
+    def test_resend_templates_timeout_and_invalid_sender(self):
+        from unittest.mock import patch
+
+        bad_sender = ResendEmailAdapter(api_key="re_test_dummy", from_email="not-an-email")
+        self.assertFalse(bad_sender.is_configured())
+        ok_bad, msg_bad = bad_sender.send_otp_email("u@example.com", "123456", "verify_email")
+        self.assertFalse(ok_bad)
+        self.assertIn("sender", msg_bad.lower())
+
+        good = ResendEmailAdapter(api_key="re_test_dummy", from_email="BI Antivirus <security@example.com>")
+        self.assertTrue(good.is_configured())
+        subj, txt, html = good.build_otp_templates("654321", "password_reset")
+        self.assertIn("Password Reset", subj)
+        self.assertIn("654321", txt)
+        self.assertIn("654321", html)
+
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")) as m_timeout:
+            ok_to, msg_to = good.send_otp_email("u@example.com", "654321", "password_reset")
+            self.assertFalse(ok_to)
+            self.assertEqual(2, m_timeout.call_count)
+            self.assertIn("timeout", msg_to.lower())
+
+    def test_premium_lifecycle_webhook_expiry_cancel_and_env_validation(self):
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from bi_antivirus.backend.account_service import PaymentProviderAdapter, validate_production_env
+
+        # 1. Production env validation
+        empty_check = validate_production_env({})
+        self.assertFalse(empty_check["production_ready"])
+        valid_b64 = base64.b64encode(b"0" * 32).decode("ascii")
+        ok_check = validate_production_env(
+            {
+                "BI_BACKEND_MASTER_KEY": valid_b64,
+                "BI_RESEND_API_KEY": "re_test_only",
+                "BI_EMAIL_FROM": "security@example.com",
+            }
+        )
+        self.assertTrue(ok_check["production_ready"])
+
+        # 2. Webhook HMAC-SHA256 verification
+        payload = b'{"event":"subscription.activated"}'
+        secret = "test_webhook_secret"
+        sig = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+        self.assertTrue(PaymentProviderAdapter.verify_webhook_signature(payload, sig, secret))
+        self.assertFalse(PaymentProviderAdapter.verify_webhook_signature(payload, "sha256=deadbeef", secret))
+        self.assertFalse(PaymentProviderAdapter.verify_webhook_signature(payload, sig, ""))
+
+        # 3. Inactive paid plan blocked by default; configured active plan activates, expires, and cancels
+        t0 = 1_700_005_000.0
+        self.svc.register("prem@example.com", "StrongPass123!", now_ts=t0)
+        self.svc.verify_otp("prem@example.com", self.mock_email.sent_messages[-1]["otp_code"], now_ts=t0 + 5)
+        _, login_res = self.svc.login("prem@example.com", "StrongPass123!", now_ts=t0 + 10)
+        tok = login_res["session_token"]
+
+        ok_inact, _ = self.svc.activate_subscription("prem@example.com", "premium_configurable", now_ts=t0 + 15)
+        self.assertFalse(ok_inact)
+
+        configured_plans = json.dumps(
+            [{"plan_id": "pro_test", "name": "Test Pro", "tier": "PREMIUM", "active": True, "price_display": None, "billing_period": None, "benefits": []}]
+        )
+        svc_cfg = AccountService(
+            db=self.db,
+            email_adapter=self.mock_email,
+            session_secret=self.svc._session_secret,
+            premium_plans_json=configured_plans,
+        )
+        ok_act, _ = svc_cfg.activate_subscription("prem@example.com", "pro_test", tier="PREMIUM", expires_at=t0 + 100, now_ts=t0 + 20)
+        self.assertTrue(ok_act)
+        _, ent_active = svc_cfg.verify_server_entitlement(tok, now_ts=t0 + 50)
+        self.assertEqual("PREMIUM", ent_active["tier"])
+
+        # After expiry -> reverts to FREE
+        _, ent_exp = svc_cfg.verify_server_entitlement(tok, now_ts=t0 + 200)
+        self.assertEqual("FREE", ent_exp["tier"])
+
+        # Cancel reverts to FREE
+        svc_cfg.activate_subscription("prem@example.com", "pro_test", tier="PREMIUM", expires_at=t0 + 500, now_ts=t0 + 210)
+        ok_can, can_res = svc_cfg.cancel_subscription("prem@example.com", now_ts=t0 + 220)
+        self.assertTrue(ok_can)
+        self.assertEqual("FREE", can_res["tier"])
+
 
 if __name__ == "__main__":
     unittest.main()
