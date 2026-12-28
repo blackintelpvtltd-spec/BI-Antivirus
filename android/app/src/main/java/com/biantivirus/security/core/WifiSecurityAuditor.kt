@@ -28,7 +28,8 @@ data class TelecomDnsEntry(
     val ipOrPrefix: String,
     val isPrefix: Boolean,
     val sourceAttribution: String,
-    val verifiedDate: String
+    val verifiedDate: String,
+    val confidence: String = "HIGH"
 )
 
 data class WifiSecurityReport(
@@ -66,55 +67,59 @@ class WifiSecurityAuditor(private val context: Context) {
         )
 
         /**
-         * Sourced Indian telecom recursive DNS resolver registry (narrow IPs/prefixes only; never entire ASNs).
+         * Sourced Indian telecom recursive DNS resolver registry.
+         * Only recursive subscriber resolvers with primary/independently corroborated evidence are allowlisted:
+         * - BSNL 61.1.1.1 (pan-India Anycast primary recursive DNS announced by @BSNLCorporate, May 2020; corroborated by Gadgets360 / OnlyTech).
+         * - BSNL regional secondaries (61.0.1.1, 61.0.2.2, 61.0.3.3, 218.248.112.49) lack primary official BSNL documentation (only community/third-party listings) -> downgraded to CAUTION.
+         * - Jio 49.45.43.42 / 49.45.43.43 (ns1/ns2.jio.com) are authoritative nameservers, and 2409:40d4::/32 is a broad prefix -> kept CAUTION.
+         * - Airtel (59.144.*, 202.56.*, 2401:4900:*) & Vi (182.19.95.*, 122.15.192.21) lack primary recursive-resolver docs (only forum/third-party listings) -> downgraded to CAUTION until live-SIM verified.
          */
         val TELECOM_DNS_REGISTRY: List<TelecomDnsEntry> = listOf(
-            // Reliance Jio (AS55836) — specific recursive resolver IPs only (no broad /32 subscriber blocks)
-            TelecomDnsEntry("Reliance Jio", "49.45.43.42", false, "dnsinspect.com / AS55836 Jio recursive DNS", "2026-12-25"),
-            TelecomDnsEntry("Reliance Jio", "49.45.43.43", false, "dnsinspect.com / AS55836 Jio recursive DNS", "2026-12-25"),
-            // Bharti Airtel (AS24560 / AS45609) — specific regional recursive resolver IPs only
-            TelecomDnsEntry("Bharti Airtel", "59.144.127.17", false, "broadband.forum / AS24560 Airtel Mumbai Fiber DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "59.144.144.45", false, "broadband.forum / AS24560 Airtel Mumbai Fiber DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "59.144.144.46", false, "broadband.forum / AS45609 Airtel Mumbai 4G DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "59.144.127.117", false, "broadband.forum / AS45609 Airtel Mumbai 4G DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "202.56.215.6", false, "broadband.forum / Airtel North DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "59.144.144.100", false, "broadband.forum / Airtel North DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "2401:4900:50:9::290", false, "broadband.forum / AS24560 Airtel IPv6 Fiber DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "2401:4900:50:9::280", false, "broadband.forum / AS24560 Airtel IPv6 Fiber DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "2401:4900:50:9::45", false, "broadband.forum / AS45609 Airtel IPv6 Mobile DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "2401:4900:50:9::38", false, "broadband.forum / AS45609 Airtel IPv6 Mobile DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "2404:a800:0:14::1:1010", false, "broadband.forum / Airtel North IPv6 DNS", "2026-12-25"),
-            TelecomDnsEntry("Bharti Airtel", "2404:a800:0:14::1:1011", false, "broadband.forum / Airtel North IPv6 DNS", "2026-12-25"),
-            // BSNL (AS9829) — specific zonal recursive resolver IPs only
-            TelecomDnsEntry("BSNL", "61.1.1.1", false, "BSNL pan-India primary DNS", "2026-12-25"),
-            TelecomDnsEntry("BSNL", "61.0.1.1", false, "BSNL North Zone DNS", "2026-12-25"),
-            TelecomDnsEntry("BSNL", "61.0.2.2", false, "BSNL East Zone DNS", "2026-12-25"),
-            TelecomDnsEntry("BSNL", "61.0.3.3", false, "BSNL South Zone DNS", "2026-12-25"),
-            TelecomDnsEntry("BSNL", "218.248.112.49", false, "BSNL West Zone regional DNS", "2026-12-25"),
-            // Vodafone Idea / Vi (AS55410 / AS45271) — specific regional recursive resolver IPs only
-            TelecomDnsEntry("Vodafone Idea (Vi)", "182.19.95.34", false, "dnschecker.org / Vi mumvfdns.vodafone.ind.in", "2026-12-25"),
-            TelecomDnsEntry("Vodafone Idea (Vi)", "182.19.95.98", false, "publicdnsserver.com / Vi Ahmedabad DNS", "2026-12-25"),
-            TelecomDnsEntry("Vodafone Idea (Vi)", "122.15.192.21", false, "dnsspy.io / Vi regional DNS", "2026-12-25")
+            // BSNL (AS9829) — primary-announced pan-India Anycast recursive resolver IP
+            TelecomDnsEntry("BSNL", "61.1.1.1", false, "https://www.gadgetsnow.com / @BSNLCorporate (May 2020 Anycast primary recursive DNS)", "2026-12-26", "HIGH")
         )
 
+        fun isValidIpAddress(ip: String): Boolean {
+            val s = ip.trim()
+            if (s.isEmpty() || s.any { it.isWhitespace() } || s.contains('/')) return false
+            if (s.contains('.')) {
+                val parts = s.split(".")
+                if (parts.size != 4) return false
+                return parts.all { part ->
+                    part.isNotEmpty() && part.all { it.isDigit() } && (part.toIntOrNull()?.let { it in 0..255 } == true)
+                }
+            }
+            if (s.contains(':')) {
+                val clean = s.substringBefore('%')
+                if (clean.isEmpty() || clean.contains(":::")) return false
+                return clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' }
+            }
+            return false
+        }
+
         fun isCgnatIp(ip: String): Boolean {
-            if (!ip.startsWith("100.")) return false
+            if (!isValidIpAddress(ip) || !ip.startsWith("100.")) return false
             val parts = ip.split(".")
             val second = parts.getOrNull(1)?.toIntOrNull() ?: return false
             return second in 64..127
         }
 
         fun isPrivateOrLocalIp(ip: String): Boolean {
-            return ip.startsWith("192.168.") ||
-                ip.startsWith("10.") ||
-                ip.startsWith("172.16.") || ip.startsWith("172.17.") || ip.startsWith("172.18.") ||
-                ip.startsWith("172.19.") || ip.startsWith("172.2") || ip.startsWith("172.30.") ||
-                ip.startsWith("172.31.") || ip == "127.0.0.1" || ip == "::1" ||
-                ip.startsWith("fe80:") || ip.startsWith("fd")
+            val clean = ip.trim().lowercase()
+            if (!isValidIpAddress(clean)) return false
+            if (clean.startsWith("172.")) {
+                val second = clean.split(".").getOrNull(1)?.toIntOrNull()
+                if (second != null && second in 16..31) return true
+            }
+            return clean.startsWith("192.168.") ||
+                clean.startsWith("10.") ||
+                clean == "127.0.0.1" || clean == "::1" ||
+                clean.startsWith("fe80:") || clean.startsWith("fd") || clean.startsWith("fc")
         }
 
         fun findTelecomEntry(ip: String): TelecomDnsEntry? {
             val normalized = ip.trim().lowercase()
+            if (!isValidIpAddress(normalized)) return null
             return TELECOM_DNS_REGISTRY.firstOrNull { entry ->
                 if (entry.isPrefix) normalized.startsWith(entry.ipOrPrefix) else normalized == entry.ipOrPrefix
             }
@@ -122,6 +127,7 @@ class WifiSecurityAuditor(private val context: Context) {
 
         fun classifyDnsResolver(ip: String, isCellular: Boolean = false): DnsResolverCategory {
             val normalized = ip.trim().lowercase()
+            if (!isValidIpAddress(normalized)) return DnsResolverCategory.EXTERNAL_UNVERIFIED
             if (normalized in TRUSTED_PUBLIC_DNS) return DnsResolverCategory.TRUSTED_PUBLIC
             if (findTelecomEntry(normalized) != null) return DnsResolverCategory.ISP_CARRIER_DNS
             if (isCgnatIp(normalized)) return DnsResolverCategory.UNVERIFIED_CGNAT
@@ -133,6 +139,58 @@ class WifiSecurityAuditor(private val context: Context) {
                 }
             }
             return DnsResolverCategory.EXTERNAL_UNVERIFIED
+        }
+
+        fun formatWifiSsid(rawSsid: String?): String? {
+            val cleaned = rawSsid?.trim()?.trim('"')?.trim()
+            if (cleaned.isNullOrBlank() ||
+                cleaned.equals("<unknown ssid>", ignoreCase = true) ||
+                cleaned.equals("0x", ignoreCase = true)
+            ) {
+                return null
+            }
+            return cleaned
+        }
+
+        fun formatFrequencyBand(freqMhz: Int): String? {
+            return when (freqMhz) {
+                in 2400..2500 -> "2.4 GHz ($freqMhz MHz)"
+                in 4900..5900 -> "5 GHz ($freqMhz MHz)"
+                in 5925..7125 -> "6 GHz ($freqMhz MHz)"
+                else -> null
+            }
+        }
+
+        fun openPrivateDnsSettings(context: Context): Pair<Boolean, String?> {
+            val pm = context.packageManager
+            val primary = android.content.Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS).apply {
+                flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            if (primary.resolveActivity(pm) != null) {
+                try {
+                    context.startActivity(primary)
+                    return true to null
+                } catch (_: Exception) {
+                }
+            }
+            val fallbacks = listOf(
+                android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS).apply {
+                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                },
+                android.content.Intent(android.provider.Settings.ACTION_SETTINGS).apply {
+                    flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+            )
+            for (fallback in fallbacks) {
+                if (fallback.resolveActivity(pm) != null) {
+                    try {
+                        context.startActivity(fallback)
+                        return false to "Opened general Android Network Settings. Navigate to Private DNS."
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            return false to "Unable to open Android Network Settings."
         }
 
         fun evaluateSecurity(
@@ -278,15 +336,9 @@ class WifiSecurityAuditor(private val context: Context) {
         return try {
             val info = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) caps?.transportInfo as? WifiInfo else null)
                 ?: @Suppress("DEPRECATION") (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
-            val rawSsid = info?.ssid?.trim('"')
-            val ssid = if (rawSsid.isNullOrBlank() || rawSsid == "<unknown ssid>") null else rawSsid
+            val ssid = formatWifiSsid(info?.ssid)
             val freqMhz = info?.frequency ?: 0
-            val band = when {
-                freqMhz in 2400..2500 -> "2.4 GHz ($freqMhz MHz)"
-                freqMhz in 4900..5900 -> "5 GHz ($freqMhz MHz)"
-                freqMhz in 5925..7125 -> "6 GHz ($freqMhz MHz)"
-                else -> null
-            }
+            val band = formatFrequencyBand(freqMhz)
             ssid to band
         } catch (_: Exception) {
             null to null

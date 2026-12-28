@@ -538,4 +538,95 @@ class Qa24InstrumentationTest {
         composeRule.onNodeWithText("Get Started").performClick()
         assertTrue(onboardingDone)
     }
+
+    @Test
+    fun dbMigrationV2ToV3PreservesLegacyCacheAndHistory() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = ctx.getDatabasePath("test_migration_v2_v3.db")
+        if (dbFile.exists()) dbFile.delete()
+
+        val rawDb = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            // Create realistic v2 schema (without apk_size / apk_mtime in app_scan_cache)
+            rawDb.execSQL(
+                """
+                CREATE TABLE scan_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scan_id TEXT UNIQUE,
+                    session_id TEXT DEFAULT '',
+                    timestamp INTEGER,
+                    file_name TEXT,
+                    file_path TEXT,
+                    file_size INTEGER,
+                    sha256 TEXT,
+                    verdict TEXT,
+                    threat_name TEXT,
+                    severity TEXT
+                )
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                CREATE TABLE app_scan_cache (
+                    package_name TEXT PRIMARY KEY,
+                    version_code INTEGER NOT NULL,
+                    last_update_time INTEGER NOT NULL,
+                    apk_sha256 TEXT NOT NULL,
+                    signing_cert_sha256 TEXT NOT NULL,
+                    classification TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    confidence_score INTEGER NOT NULL,
+                    threat_name TEXT,
+                    matched_rules_csv TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    forensic_note TEXT NOT NULL,
+                    cached_at_ms INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO scan_history (scan_id, session_id, timestamp, file_name, file_path, file_size, sha256, verdict, threat_name, severity)
+                VALUES ('SCAN-V2-1', 'SESS-V2-1', 1700000000000, 'v2_sample.apk', '/sdcard/v2_sample.apk', 4096, '${"a".repeat(64)}', 'CLEAN', '', 'NONE')
+                """.trimIndent()
+            )
+            rawDb.execSQL(
+                """
+                INSERT INTO app_scan_cache (package_name, version_code, last_update_time, apk_sha256, signing_cert_sha256, classification, verdict, confidence_score, threat_name, matched_rules_csv, summary, forensic_note, cached_at_ms)
+                VALUES ('com.example.v2app', 42, 1700000000000, '${"b".repeat(64)}', '${"c".repeat(64)}', 'VERIFIED', 'CLEAN', 95, '', '', 'Verified v2', 'CERT:OFFICIAL', 1700000001000)
+                """.trimIndent()
+            )
+
+            val helper = ScanHistoryDatabase(ctx)
+            helper.onUpgrade(rawDb, 2, 3)
+
+            // Verify existing v2 rows preserved and new columns added with default 0
+            val histCursor = rawDb.rawQuery("SELECT scan_id, session_id FROM scan_history WHERE scan_id = 'SCAN-V2-1'", null)
+            assertTrue(histCursor.moveToFirst())
+            assertEquals("SESS-V2-1", histCursor.getString(1))
+            histCursor.close()
+
+            val cacheCursor = rawDb.rawQuery("SELECT package_name, apk_size, apk_mtime FROM app_scan_cache WHERE package_name = 'com.example.v2app'", null)
+            assertTrue(cacheCursor.moveToFirst())
+            assertEquals("com.example.v2app", cacheCursor.getString(0))
+            assertEquals(0L, cacheCursor.getLong(1))
+            assertEquals(0L, cacheCursor.getLong(2))
+            cacheCursor.close()
+
+            // Legacy v2 rows (apk_size=0, apk_mtime=0) must NOT trigger metadata-only fast-path
+            assertNull(
+                helper.getCachedAppScanByMetadata(
+                    packageName = "com.example.v2app",
+                    versionCode = 42L,
+                    lastUpdateTime = 1700000000000L,
+                    signingCertSha256 = "c".repeat(64),
+                    apkSize = 0L,
+                    apkMtime = 0L
+                )
+            )
+        } finally {
+            rawDb.close()
+            dbFile.delete()
+        }
+    }
 }

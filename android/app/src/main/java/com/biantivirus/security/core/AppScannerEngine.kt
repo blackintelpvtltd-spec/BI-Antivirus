@@ -162,9 +162,7 @@ class AppScannerEngine(
                 pkg.packageName in selectedPackages
             } else {
                 val pkgFlags = pkg.applicationInfo?.flags ?: 0
-                val apkDir = pkg.applicationInfo?.sourceDir ?: ""
-                val isSystem = (pkgFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0 ||
-                    isSystemPartitionPath(apkDir)
+                val isSystem = (pkgFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
                 includeSystemApps || !isSystem
             }
         }
@@ -274,7 +272,7 @@ class AppScannerEngine(
     }
 
     fun isSystemPartitionPath(apkPath: String): Boolean {
-        if (apkPath.isBlank()) return false
+        if (apkPath.isBlank() || apkPath.contains("..")) return false
         return apkPath.startsWith("/system/") ||
             apkPath.startsWith("/product/") ||
             apkPath.startsWith("/system_ext/") ||
@@ -287,10 +285,14 @@ class AppScannerEngine(
         val appFlags = appInfo?.flags ?: 0
         val apkPath = appInfo?.sourceDir ?: ""
         val isPartitionSystem = isSystemPartitionPath(apkPath)
-        val isSystem = (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0 || isPartitionSystem
+        val isSystemFlag = (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
         val isUpdatedSystemApp = (appFlags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        // UPD-11: Never classify an app as system merely because its path looks like /system/ or /product/.
+        // Require OS system flags alongside either a valid system partition path or FLAG_UPDATED_SYSTEM_APP.
+        val isSystem = isSystemFlag && (isPartitionSystem || isUpdatedSystemApp || apkPath.isBlank())
         val apkFile = File(apkPath)
         val apkSize = if (apkFile.exists()) apkFile.length() else 0L
+        val apkMtime = if (apkFile.exists()) apkFile.lastModified() else 0L
 
         val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             pkg.longVersionCode
@@ -300,7 +302,74 @@ class AppScannerEngine(
         }
         val vName = pkg.versionName ?: "1.0"
 
-        // Calculate APK digests (read streaming safely up to 32MB for quick analysis)
+        val certSha256 = extractSigningCertSha256(pkg)
+        val currentUserTrusted = trustedAppsStore?.isAppTrusted(pkg.packageName, certSha256) == true
+
+        // UPD-02: Safe digest reuse fast-path for independently VERIFIED + CLEAN apps when package + file identity match.
+        // Never skip SHA-256 recomputation or threat checks if metadata changed, cert/file identity is missing, or app is UNKNOWN/SUSPICIOUS/MALICIOUS.
+        if (quickScanMode && historyDb != null && !currentUserTrusted && certSha256.isNotEmpty() && apkSize > 0L && apkMtime > 0L) {
+            val cachedMeta = historyDb.getCachedAppScanByMetadata(
+                packageName = pkg.packageName,
+                versionCode = vCode,
+                lastUpdateTime = pkg.lastUpdateTime,
+                signingCertSha256 = certSha256,
+                apkSize = apkSize,
+                apkMtime = apkMtime
+            )
+            if (cachedMeta != null) {
+                val cachedClass = try { AppClassification.valueOf(cachedMeta.classification) } catch (_: Exception) { null }
+                val cachedVerdict = try { ScanVerdict.valueOf(cachedMeta.verdict) } catch (_: Exception) { null }
+                val nowMs = System.currentTimeMillis()
+                val isCorrupted = cachedClass == null || cachedVerdict == null ||
+                    cachedMeta.confidenceScore !in 0..100 ||
+                    cachedMeta.cachedAtMs <= 0L ||
+                    cachedMeta.cachedAtMs > nowMs + 86_400_000L ||
+                    !TrustedCertificateAllowlist.isValidSha256Hex(cachedMeta.apkSha256)
+                if (isCorrupted) {
+                    try { historyDb.invalidateAppScanCache(pkg.packageName) } catch (_: Exception) {}
+                } else if (cachedClass == AppClassification.VERIFIED && cachedVerdict == ScanVerdict.CLEAN &&
+                    signatureDb.findBySha256(cachedMeta.apkSha256) == null
+                ) {
+                    val installerPkg = getInstallerPackage(pkg.packageName)
+                    val provenance = classifyProvenance(installerPkg, isSystem)
+                    val rules = if (cachedMeta.matchedRulesCsv.isBlank()) emptyList() else cachedMeta.matchedRulesCsv.split("|")
+                    return InstalledAppThreat(
+                        packageName = pkg.packageName,
+                        appName = appName,
+                        versionName = vName,
+                        versionCode = vCode,
+                        apkPath = apkPath,
+                        apkSize = apkSize,
+                        isSystemApp = isSystem,
+                        sha256 = cachedMeta.apkSha256,
+                        md5 = "",
+                        verdict = cachedVerdict,
+                        threatName = cachedMeta.threatName,
+                        threatFamily = null,
+                        severity = ThreatSeverity.NONE,
+                        matchedRules = rules,
+                        suspiciousPermissions = emptyList(),
+                        confidenceScore = cachedMeta.confidenceScore,
+                        explainableReason = cachedMeta.summary,
+                        signingCertSha256 = certSha256,
+                        classification = cachedClass,
+                        evidence = listOf("SCAN_CACHE_HIT", "DIGEST_REUSE_VERIFIED", "PROVENANCE:${provenance.label}"),
+                        recommendedAction = "Verified package. No action required.",
+                        provenance = provenance,
+                        signingHistoryCount = extractSigningHistoryCount(pkg),
+                        inspectedComponents = listOf("Cached Verified Snapshot (Metadata & Signer Match)"),
+                        uninspectedNotes = null,
+                        suspiciousComponent = null,
+                        confidenceMeaning = "Cached result (${cachedMeta.confidenceScore}%): APK size, mtime, version, and signing certificate unchanged since last audit.",
+                        isDualUseTool = pkg.packageName in DUAL_USE_REMOTE_ACCESS_PACKAGES,
+                        showUninstallAction = false,
+                        userTrusted = false
+                    )
+                }
+            }
+        }
+
+        // Calculate APK digests (read streaming safely)
         var sha256 = ""
         var md5 = ""
         if (apkFile.exists() && apkFile.canRead()) {
@@ -313,74 +382,7 @@ class AppScannerEngine(
             }
         }
 
-        val certSha256 = extractSigningCertSha256(pkg)
-        val currentUserTrusted = trustedAppsStore?.isAppTrusted(pkg.packageName, certSha256) == true
-
-        // UPD-02: Persistent scan cache keyed by packageName + versionCode + lastUpdateTime + apkSha256 + signingCertSha256
-        if (quickScanMode && historyDb != null && sha256.isNotEmpty() && !currentUserTrusted) {
-            val cached = historyDb.getCachedAppScan(pkg.packageName, vCode, pkg.lastUpdateTime, sha256, certSha256)
-            if (cached != null) {
-                val cachedClass = try { AppClassification.valueOf(cached.classification) } catch (_: Exception) { null }
-                val cachedVerdict = try { ScanVerdict.valueOf(cached.verdict) } catch (_: Exception) { null }
-                if (cachedClass == null || cachedVerdict == null) {
-                    // Corrupted cache entry: invalidate and fall through to a fresh scan
-                    try { historyDb.invalidateAppScanCache(pkg.packageName) } catch (_: Exception) {}
-                } else {
-                val installerPkg = getInstallerPackage(pkg.packageName)
-                val provenance = classifyProvenance(installerPkg, isSystem)
-                val rules = if (cached.matchedRulesCsv.isBlank()) emptyList() else cached.matchedRulesCsv.split("|")
-                val showUninstall = !isSystem && (
-                    cachedClass == AppClassification.MALICIOUS ||
-                        (cachedClass == AppClassification.SUSPICIOUS && (provenance == AppProvenance.SIDELOADED || provenance == AppProvenance.UNKNOWN))
-                    )
-                return InstalledAppThreat(
-                    packageName = pkg.packageName,
-                    appName = appName,
-                    versionName = vName,
-                    versionCode = vCode,
-                    apkPath = apkPath,
-                    apkSize = apkSize,
-                    isSystemApp = isSystem,
-                    sha256 = sha256,
-                    md5 = md5,
-                    verdict = cachedVerdict,
-                    threatName = cached.threatName,
-                    threatFamily = null,
-                    severity = when (cachedClass) {
-                        AppClassification.MALICIOUS -> ThreatSeverity.CRITICAL
-                        AppClassification.SUSPICIOUS -> ThreatSeverity.HIGH
-                        AppClassification.CAUTION -> ThreatSeverity.LOW
-                        else -> ThreatSeverity.NONE
-                    },
-                    matchedRules = rules,
-                    suspiciousPermissions = emptyList(),
-                    confidenceScore = cached.confidenceScore,
-                    explainableReason = cached.summary,
-                    signingCertSha256 = certSha256,
-                    classification = cachedClass,
-                    evidence = listOf("SCAN_CACHE_HIT", "PROVENANCE:${provenance.label}"),
-                    recommendedAction = when (cachedClass) {
-                        AppClassification.MALICIOUS -> "Uninstall this application manually via Android Settings and do not grant sensitive permissions."
-                        AppClassification.SUSPICIOUS -> "Review permissions in App Settings and verify the install source before continuing to use this app."
-                        AppClassification.CAUTION -> "Legitimate dual-use tool. Keep only if you actively use it and never share access with unknown callers."
-                        AppClassification.VERIFIED -> "Verified package. No action required."
-                        AppClassification.UNKNOWN -> "No malicious indicators found (unverified third-party signer). Keep app updated from trusted sources."
-                    },
-                    provenance = provenance,
-                    signingHistoryCount = extractSigningHistoryCount(pkg),
-                    inspectedComponents = listOf("Cached Verified Snapshot (APK SHA-256 & Signer Match)"),
-                    uninspectedNotes = null,
-                    suspiciousComponent = null,
-                    confidenceMeaning = "Cached result (${cached.confidenceScore}%): APK hash, version, and signing certificate unchanged since last audit.",
-                    isDualUseTool = pkg.packageName in DUAL_USE_REMOTE_ACCESS_PACKAGES,
-                    showUninstallAction = showUninstall,
-                    userTrusted = false
-                )
-                }
-            }
-        }
-
-        // 1. Signature Database Lookup
+        // 1. Signature Database Lookup (never bypassed by cache so updated threat intel always applies)
         val sigMatch = if (sha256.isNotEmpty()) signatureDb.findBySha256(sha256) else null
             ?: if (md5.isNotEmpty()) signatureDb.findByMd5(md5) else null
 
@@ -408,6 +410,57 @@ class AppScannerEngine(
             )
             recordThreatInHistory(threat)
             return threat
+        }
+
+        // UPD-02: Hash-keyed cache check (for when apkSize/apkMtime were 0 or unpopulated in legacy v2 cache rows)
+        if (quickScanMode && historyDb != null && sha256.isNotEmpty() && !currentUserTrusted) {
+            val cached = historyDb.getCachedAppScan(pkg.packageName, vCode, pkg.lastUpdateTime, sha256, certSha256)
+            if (cached != null) {
+                val cachedClass = try { AppClassification.valueOf(cached.classification) } catch (_: Exception) { null }
+                val cachedVerdict = try { ScanVerdict.valueOf(cached.verdict) } catch (_: Exception) { null }
+                val isCorrupted = cachedClass == null || cachedVerdict == null ||
+                    cached.confidenceScore !in 0..100 || cached.cachedAtMs <= 0L
+                if (isCorrupted) {
+                    // Corrupted cache entry: invalidate and fall through to a fresh scan
+                    try { historyDb.invalidateAppScanCache(pkg.packageName) } catch (_: Exception) {}
+                } else if (cachedClass == AppClassification.VERIFIED && cachedVerdict == ScanVerdict.CLEAN) {
+                    val installerPkg = getInstallerPackage(pkg.packageName)
+                    val provenance = classifyProvenance(installerPkg, isSystem)
+                    val rules = if (cached.matchedRulesCsv.isBlank()) emptyList() else cached.matchedRulesCsv.split("|")
+                    return InstalledAppThreat(
+                        packageName = pkg.packageName,
+                        appName = appName,
+                        versionName = vName,
+                        versionCode = vCode,
+                        apkPath = apkPath,
+                        apkSize = apkSize,
+                        isSystemApp = isSystem,
+                        sha256 = sha256,
+                        md5 = md5,
+                        verdict = cachedVerdict,
+                        threatName = cached.threatName,
+                        threatFamily = null,
+                        severity = ThreatSeverity.NONE,
+                        matchedRules = rules,
+                        suspiciousPermissions = emptyList(),
+                        confidenceScore = cached.confidenceScore,
+                        explainableReason = cached.summary,
+                        signingCertSha256 = certSha256,
+                        classification = cachedClass,
+                        evidence = listOf("SCAN_CACHE_HIT", "PROVENANCE:${provenance.label}"),
+                        recommendedAction = "Verified package. No action required.",
+                        provenance = provenance,
+                        signingHistoryCount = extractSigningHistoryCount(pkg),
+                        inspectedComponents = listOf("Cached Verified Snapshot (APK SHA-256 & Signer Match)"),
+                        uninspectedNotes = null,
+                        suspiciousComponent = null,
+                        confidenceMeaning = "Cached result (${cached.confidenceScore}%): APK hash, version, and signing certificate unchanged since last audit.",
+                        isDualUseTool = pkg.packageName in DUAL_USE_REMOTE_ACCESS_PACKAGES,
+                        showUninstallAction = false,
+                        userTrusted = false
+                    )
+                }
+            }
         }
 
         // 2. Application Provenance, Signing Lineage, Permissions & Multi-Indicator Behavioral Profiling
@@ -498,6 +551,21 @@ class AppScannerEngine(
         val isDebuggable = (appInfo?.flags?.and(ApplicationInfo.FLAG_DEBUGGABLE) ?: 0) != 0
         val targetSdk = appInfo?.targetSdkVersion ?: 34
 
+        if (isPartitionSystem && !isSystemFlag) {
+            matchedRules.add("CONFLICT:UNFLAGGED_SYSTEM_PATH")
+        }
+        if (isDebuggable && isTrustedStoreOrSystem) {
+            matchedRules.add("CONFLICT:DEBUGGABLE_STORE_OR_SYSTEM_APP")
+            if (verdict == ScanVerdict.CLEAN) {
+                verdict = ScanVerdict.SUSPICIOUS
+                threatName = "Security.ConflictingDebuggableBuild"
+                threatFamily = "UpdateIntegrity"
+                severity = ThreatSeverity.MEDIUM
+                confidence = 65
+                suspiciousComponent = "AndroidManifest.xml (FLAG_DEBUGGABLE)"
+                reason = "Application claims trusted store/system provenance but has FLAG_DEBUGGABLE enabled."
+            }
+        }
         if (!isSystem && isDebuggable && !isTrustedStoreOrSystem && !hasPinnedPublisherCert) {
             matchedRules.add("UPDATE_SEC:DEBUGGABLE_APK")
             if (verdict == ScanVerdict.CLEAN) {
@@ -580,41 +648,43 @@ class AppScannerEngine(
             }
         }
 
+        val certAudit = (if (apkFile.exists() && apkFile.canRead()) {
+            CertificateInspector.inspectApkSigningBlock(apkFile)
+        } else null)?.let { if (it.parsed) it else null }
+            ?: extractSigningCertBytes(pkg)?.let { CertificateInspector.inspectX509Bytes(it) }
+
+        if (certAudit != null && certAudit.parsed && certAudit.findings.isNotEmpty() && (!isTrustedStoreOrSystem || certAudit.isDebugCert)) {
+            matchedRules.addAll(certAudit.findings)
+            evidence.add("X509_SUBJECT:${certAudit.subjectDn}")
+            if (certAudit.isDebugCert && verdict == ScanVerdict.CLEAN) {
+                verdict = ScanVerdict.SUSPICIOUS
+                classification = AppClassification.SUSPICIOUS
+                threatName = "Security.DebugSignedApplication"
+                threatFamily = "CertificateAnomaly"
+                severity = ThreatSeverity.MEDIUM
+                confidence = 78
+                suspiciousComponent = "X.509 Signing Block"
+                reason = "Application is signed with an Android Debug certificate (${certAudit.subjectDn}), unsuitable for production release."
+            }
+        }
+
+        // UPD-01 & UPD-11: Valid Play Store / Recognized Store / OEM release certificate upgrade to VERIFIED
+        // Requires BOTH trusted store/system provenance AND valid non-debug X.509 certificate AND clean manifest/signature state.
+        val hasValidReleaseCert = certAudit?.parsed == true && !certAudit.isDebugCert && certSha256.isNotEmpty()
+        val hasTrustedOemCert = TrustedCertificateAllowlist.isTrustedOemSigner(certSha256)
+        if (verdict == ScanVerdict.CLEAN && !isCertMismatchClone && !isDebuggable &&
+            (hasTrustedOemCert || (isTrustedStoreOrSystem && hasValidReleaseCert))
+        ) {
+            classification = AppClassification.VERIFIED
+            confidence = if (hasPinnedPublisherCert) 96 else if (isSystem || hasTrustedOemCert) 91 else 88
+            evidence.add(if (isSystem || hasTrustedOemCert) "CERT:SYSTEM_OEM_VERIFIED" else "CERT:STORE_RELEASE_CERT_VERIFIED")
+        }
+
         if (apkFile.exists() && apkFile.canRead()) {
             inspectedComponents.add("Base APK Archive")
             val nativeLibCount = countNativeLibraries(apkFile)
             if (nativeLibCount > 0) {
                 inspectedComponents.add("Native Libraries ($nativeLibCount .so entries)")
-            }
-
-            val certAudit = CertificateInspector.inspectApkSigningBlock(apkFile).let { v1 ->
-                if (v1.parsed) v1 else (extractSigningCertBytes(pkg)?.let { CertificateInspector.inspectX509Bytes(it) } ?: v1)
-            }
-            if (certAudit.parsed && certAudit.findings.isNotEmpty() && (!isTrustedStoreOrSystem || certAudit.isDebugCert)) {
-                matchedRules.addAll(certAudit.findings)
-                evidence.add("X509_SUBJECT:${certAudit.subjectDn}")
-                if (certAudit.isDebugCert && verdict == ScanVerdict.CLEAN) {
-                    verdict = ScanVerdict.SUSPICIOUS
-                    classification = AppClassification.SUSPICIOUS
-                    threatName = "Security.DebugSignedApplication"
-                    threatFamily = "CertificateAnomaly"
-                    severity = ThreatSeverity.MEDIUM
-                    confidence = 78
-                    suspiciousComponent = "X.509 Signing Block"
-                    reason = "Non-store application is signed with an Android Debug certificate (${certAudit.subjectDn}), unsuitable for production release."
-                }
-            }
-
-            // UPD-01: Valid Play Store / Recognized Store / OEM release certificate upgrade to VERIFIED
-            // Requires BOTH trusted store/system provenance AND valid non-debug X.509 certificate AND clean manifest/signature state.
-            val hasValidReleaseCert = certAudit.parsed && !certAudit.isDebugCert && certSha256.isNotEmpty()
-            val hasTrustedOemCert = TrustedCertificateAllowlist.isTrustedOemSigner(certSha256)
-            if (verdict == ScanVerdict.CLEAN && !isCertMismatchClone &&
-                (hasTrustedOemCert || (isTrustedStoreOrSystem && hasValidReleaseCert))
-            ) {
-                classification = AppClassification.VERIFIED
-                confidence = if (hasPinnedPublisherCert) 96 else if (isSystem || hasTrustedOemCert) 91 else 88
-                evidence.add(if (isSystem || hasTrustedOemCert) "CERT:SYSTEM_OEM_VERIFIED" else "CERT:STORE_RELEASE_CERT_VERIFIED")
             }
 
             val embeddedPayloads = inspectApkEmbeddedPayloads(apkFile)
@@ -802,7 +872,9 @@ class AppScannerEngine(
                         matchedRulesCsv = matchedRules.joinToString("|"),
                         summary = reason,
                         forensicNote = evidence.joinToString("; "),
-                        cachedAtMs = System.currentTimeMillis()
+                        cachedAtMs = System.currentTimeMillis(),
+                        apkSize = apkSize,
+                        apkMtime = apkMtime
                     )
                 )
             } catch (_: Exception) {
@@ -860,7 +932,15 @@ class AppScannerEngine(
         val pm = context?.packageManager ?: return null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                pm.getInstallSourceInfo(packageName).installingPackageName
+                val info = pm.getInstallSourceInfo(packageName)
+                val installing = info.installingPackageName
+                val initiating = info.initiatingPackageName
+                // Detect adb install -i com.android.vending spoofing where initiatingPackageName is com.android.shell
+                if (initiating == "com.android.shell" && installing != "com.android.shell") {
+                    "com.android.shell"
+                } else {
+                    installing
+                }
             } else {
                 @Suppress("DEPRECATION")
                 pm.getInstallerPackageName(packageName)

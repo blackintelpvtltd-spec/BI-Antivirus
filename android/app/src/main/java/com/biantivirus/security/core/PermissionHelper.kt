@@ -248,9 +248,39 @@ object PermissionHelper {
 
     fun createAppSettingsIntent(packageName: String): Intent {
         return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.fromParts("package", packageName, null)
+            data = Uri.fromParts("package", packageName.trim(), null)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
+    }
+
+    fun openAppPermissionSettings(context: Context, packageName: String): Pair<Boolean, String?> {
+        val cleanPkg = packageName.trim()
+        if (cleanPkg.isBlank() || cleanPkg.any { it.isWhitespace() }) {
+            return false to "Invalid package identifier; open Android Settings -> Apps manually."
+        }
+        val pm = context.packageManager
+        val primary = createAppSettingsIntent(cleanPkg)
+        if (primary.resolveActivity(pm) != null) {
+            try {
+                context.startActivity(primary)
+                return true to null
+            } catch (_: Exception) {
+            }
+        }
+        val fallbacks = listOf(
+            Intent(Settings.ACTION_APPLICATION_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK },
+            Intent(Settings.ACTION_SETTINGS).apply { flags = Intent.FLAG_ACTIVITY_NEW_TASK }
+        )
+        for (fallback in fallbacks) {
+            if (fallback.resolveActivity(pm) != null) {
+                try {
+                    context.startActivity(fallback)
+                    return false to "App-specific settings screen unavailable; opened Android Settings instead."
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return false to "Unable to open Android Settings on this device. Open Settings -> Apps manually."
     }
 
     fun createUsageAccessSettingsIntent(): Intent {

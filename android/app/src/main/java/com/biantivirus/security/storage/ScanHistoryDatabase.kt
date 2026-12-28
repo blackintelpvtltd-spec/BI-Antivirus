@@ -21,7 +21,9 @@ data class CachedAppScanRecord(
     val matchedRulesCsv: String,
     val summary: String,
     val forensicNote: String,
-    val cachedAtMs: Long
+    val cachedAtMs: Long,
+    val apkSize: Long = 0L,
+    val apkMtime: Long = 0L
 )
 
 data class ScanSessionRecord(
@@ -51,7 +53,7 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
 
     companion object {
         private const val DATABASE_NAME = "bi_antivirus_history.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 3
 
         private const val TABLE_HISTORY = "scan_history"
         private const val COL_ID = "id"
@@ -107,7 +109,9 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
                 matched_rules_csv TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 forensic_note TEXT NOT NULL,
-                cached_at_ms INTEGER NOT NULL
+                cached_at_ms INTEGER NOT NULL,
+                apk_size INTEGER NOT NULL DEFAULT 0,
+                apk_mtime INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -143,52 +147,64 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
     }
 
     internal fun getMigrationStatements(oldVersion: Int): List<String> {
-        if (oldVersion >= 2) return emptyList()
-        return listOf(
-            "ALTER TABLE $TABLE_HISTORY ADD COLUMN $COL_SESSION_ID TEXT DEFAULT ''",
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_APP_CACHE (
-                package_name TEXT PRIMARY KEY,
-                version_code INTEGER NOT NULL,
-                last_update_time INTEGER NOT NULL,
-                apk_sha256 TEXT NOT NULL,
-                signing_cert_sha256 TEXT NOT NULL,
-                classification TEXT NOT NULL,
-                verdict TEXT NOT NULL,
-                confidence_score INTEGER NOT NULL,
-                threat_name TEXT,
-                matched_rules_csv TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                forensic_note TEXT NOT NULL,
-                cached_at_ms INTEGER NOT NULL
+        val stmts = mutableListOf<String>()
+        if (oldVersion < 2) {
+            stmts.add("ALTER TABLE $TABLE_HISTORY ADD COLUMN $COL_SESSION_ID TEXT DEFAULT ''")
+            stmts.add(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_APP_CACHE (
+                    package_name TEXT PRIMARY KEY,
+                    version_code INTEGER NOT NULL,
+                    last_update_time INTEGER NOT NULL,
+                    apk_sha256 TEXT NOT NULL,
+                    signing_cert_sha256 TEXT NOT NULL,
+                    classification TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    confidence_score INTEGER NOT NULL,
+                    threat_name TEXT,
+                    matched_rules_csv TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    forensic_note TEXT NOT NULL,
+                    cached_at_ms INTEGER NOT NULL,
+                    apk_size INTEGER NOT NULL DEFAULT 0,
+                    apk_mtime INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent()
             )
-            """.trimIndent(),
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_SESSIONS (
-                session_id TEXT PRIMARY KEY,
-                started_at INTEGER NOT NULL,
-                completed_at INTEGER NOT NULL,
-                scan_type TEXT NOT NULL,
-                status TEXT NOT NULL,
-                total_items INTEGER NOT NULL,
-                scanned_items INTEGER NOT NULL,
-                threat_count INTEGER NOT NULL,
-                caution_count INTEGER NOT NULL,
-                total_bytes INTEGER NOT NULL
+            stmts.add(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_SESSIONS (
+                    session_id TEXT PRIMARY KEY,
+                    started_at INTEGER NOT NULL,
+                    completed_at INTEGER NOT NULL,
+                    scan_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    total_items INTEGER NOT NULL,
+                    scanned_items INTEGER NOT NULL,
+                    threat_count INTEGER NOT NULL,
+                    caution_count INTEGER NOT NULL,
+                    total_bytes INTEGER NOT NULL
+                )
+                """.trimIndent()
             )
-            """.trimIndent(),
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_FP_REPORTS (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                package_name TEXT NOT NULL,
-                cert_sha256 TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                matched_rules TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                status TEXT NOT NULL
+            stmts.add(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_FP_REPORTS (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    package_name TEXT NOT NULL,
+                    cert_sha256 TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    matched_rules TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    status TEXT NOT NULL
+                )
+                """.trimIndent()
             )
-            """.trimIndent()
-        )
+        } else if (oldVersion < 3) {
+            stmts.add("ALTER TABLE $TABLE_APP_CACHE ADD COLUMN apk_size INTEGER NOT NULL DEFAULT 0")
+            stmts.add("ALTER TABLE $TABLE_APP_CACHE ADD COLUMN apk_mtime INTEGER NOT NULL DEFAULT 0")
+        }
+        return stmts
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -372,22 +388,62 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
         )
         cursor.use { c ->
             if (!c.moveToFirst()) return null
-            return CachedAppScanRecord(
-                packageName = c.getString(c.getColumnIndexOrThrow("package_name")),
-                versionCode = c.getLong(c.getColumnIndexOrThrow("version_code")),
-                lastUpdateTime = c.getLong(c.getColumnIndexOrThrow("last_update_time")),
-                apkSha256 = c.getString(c.getColumnIndexOrThrow("apk_sha256")),
-                signingCertSha256 = c.getString(c.getColumnIndexOrThrow("signing_cert_sha256")),
-                classification = c.getString(c.getColumnIndexOrThrow("classification")),
-                verdict = c.getString(c.getColumnIndexOrThrow("verdict")),
-                confidenceScore = c.getInt(c.getColumnIndexOrThrow("confidence_score")),
-                threatName = c.getString(c.getColumnIndexOrThrow("threat_name"))?.ifBlank { null },
-                matchedRulesCsv = c.getString(c.getColumnIndexOrThrow("matched_rules_csv")),
-                summary = c.getString(c.getColumnIndexOrThrow("summary")),
-                forensicNote = c.getString(c.getColumnIndexOrThrow("forensic_note")),
-                cachedAtMs = c.getLong(c.getColumnIndexOrThrow("cached_at_ms"))
-            )
+            return readCachedAppScanRow(c)
         }
+    }
+
+    fun getCachedAppScanByMetadata(
+        packageName: String,
+        versionCode: Long,
+        lastUpdateTime: Long,
+        signingCertSha256: String,
+        apkSize: Long,
+        apkMtime: Long
+    ): CachedAppScanRecord? {
+        if (apkSize <= 0L || apkMtime <= 0L) return null
+        val cursor = readableDatabase.query(
+            TABLE_APP_CACHE,
+            null,
+            "package_name = ? AND version_code = ? AND last_update_time = ? AND signing_cert_sha256 = ? AND apk_size = ? AND apk_mtime = ?",
+            arrayOf(
+                packageName,
+                versionCode.toString(),
+                lastUpdateTime.toString(),
+                signingCertSha256,
+                apkSize.toString(),
+                apkMtime.toString()
+            ),
+            null,
+            null,
+            null,
+            "1"
+        )
+        cursor.use { c ->
+            if (!c.moveToFirst()) return null
+            return readCachedAppScanRow(c)
+        }
+    }
+
+    private fun readCachedAppScanRow(c: android.database.Cursor): CachedAppScanRecord {
+        val sizeIdx = c.getColumnIndex("apk_size")
+        val mtimeIdx = c.getColumnIndex("apk_mtime")
+        return CachedAppScanRecord(
+            packageName = c.getString(c.getColumnIndexOrThrow("package_name")),
+            versionCode = c.getLong(c.getColumnIndexOrThrow("version_code")),
+            lastUpdateTime = c.getLong(c.getColumnIndexOrThrow("last_update_time")),
+            apkSha256 = c.getString(c.getColumnIndexOrThrow("apk_sha256")),
+            signingCertSha256 = c.getString(c.getColumnIndexOrThrow("signing_cert_sha256")),
+            classification = c.getString(c.getColumnIndexOrThrow("classification")),
+            verdict = c.getString(c.getColumnIndexOrThrow("verdict")),
+            confidenceScore = c.getInt(c.getColumnIndexOrThrow("confidence_score")),
+            threatName = c.getString(c.getColumnIndexOrThrow("threat_name"))?.ifBlank { null },
+            matchedRulesCsv = c.getString(c.getColumnIndexOrThrow("matched_rules_csv")),
+            summary = c.getString(c.getColumnIndexOrThrow("summary")),
+            forensicNote = c.getString(c.getColumnIndexOrThrow("forensic_note")),
+            cachedAtMs = c.getLong(c.getColumnIndexOrThrow("cached_at_ms")),
+            apkSize = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L,
+            apkMtime = if (mtimeIdx >= 0) c.getLong(mtimeIdx) else 0L
+        )
     }
 
     fun putCachedAppScan(record: CachedAppScanRecord) {
@@ -405,6 +461,8 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
             put("summary", record.summary)
             put("forensic_note", record.forensicNote)
             put("cached_at_ms", record.cachedAtMs)
+            put("apk_size", record.apkSize)
+            put("apk_mtime", record.apkMtime)
         }
         writableDatabase.insertWithOnConflict(TABLE_APP_CACHE, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }

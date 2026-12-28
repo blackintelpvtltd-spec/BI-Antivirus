@@ -140,18 +140,13 @@ fun WifiSecurityScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         OutlinedButton(
                             onClick = {
-                                try {
-                                    context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
-                                } catch (_: Exception) {
-                                    try {
-                                        context.startActivity(Intent(Settings.ACTION_SETTINGS))
-                                    } catch (_: Exception) {
-                                        android.widget.Toast.makeText(
-                                            context,
-                                            "Unable to open Android Network Settings.",
-                                            android.widget.Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
+                                val (openedExact, fallbackMsg) = WifiSecurityAuditor.openPrivateDnsSettings(context)
+                                if (!openedExact && !fallbackMsg.isNullOrBlank()) {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        fallbackMsg,
+                                        android.widget.Toast.LENGTH_LONG
+                                    ).show()
                                 }
                             },
                             shape = RoundedCornerShape(8.dp),

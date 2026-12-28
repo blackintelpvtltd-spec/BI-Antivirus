@@ -563,13 +563,9 @@ class MainActivity : FragmentActivity() {
                             isAuditing = isPrivacyAuditing,
                             onRefreshAudit = { runPrivacyAudit() },
                             onManageApp = { pkg ->
-                                try {
-                                    startActivity(app.privacyAuditor.createAppDetailsIntent(pkg))
-                                } catch (e: Exception) {
-                                    try {
-                                        startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS))
-                                    } catch (_: Exception) {}
-                                    Toast.makeText(this, "Cannot open App Settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                val (openedExact, fallbackMsg) = com.biantivirus.security.core.PermissionHelper.openAppPermissionSettings(this, pkg)
+                                if (!openedExact && !fallbackMsg.isNullOrBlank()) {
+                                    Toast.makeText(this, fallbackMsg, Toast.LENGTH_LONG).show()
                                 }
                             },
                             onBackClick = { navigateBack() },

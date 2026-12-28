@@ -33,7 +33,8 @@ data class AppPrivacyProfile(
     val sensitivePermissions: List<SensitivePermission>,
     val riskScore: Int,
     val riskLevel: PrivacyRiskLevel,
-    val recommendation: String
+    val recommendation: String,
+    val riskReasons: List<String> = emptyList()
 )
 
 data class SecuritySettingRecommendation(
@@ -241,7 +242,84 @@ class PrivacyAuditor(private val context: Context? = null) {
         }
 
         // Cap individual app risk score at 100
-        val cappedRiskScore = scoreAccumulator.coerceIn(0, 100)
+        var adjustedScore = scoreAccumulator
+
+        val grantedIds = detectedSensitive.map { it.permissionId }.toSet()
+        val appCategory = try {
+            if (Build.VERSION.SDK_INT == 0 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                pkg.applicationInfo?.category ?: ApplicationInfo.CATEGORY_UNDEFINED
+            } else {
+                ApplicationInfo.CATEGORY_UNDEFINED
+            }
+        } catch (_: Throwable) {
+            ApplicationInfo.CATEGORY_UNDEFINED
+        }
+
+        val riskReasons = mutableListOf<String>()
+
+        // 1. Unexpected background access check
+        val hasBackgroundLocation = "android.permission.ACCESS_BACKGROUND_LOCATION" in grantedIds
+        val isMapsCategory = appCategory == ApplicationInfo.CATEGORY_MAPS
+        if (hasBackgroundLocation && !isMapsCategory) {
+            adjustedScore += 10
+            riskReasons.add("Unexpected background location access outside navigation/maps category.")
+        }
+
+        // 2. Permission/category mismatch check (e.g. Game/Media/News requesting SMS, Call Log, Accessibility, Device Admin)
+        // Note: on JVM unit-test stubs (SDK_INT == 0), uninitialized ApplicationInfo.category defaults to 0 (same numeric value as CATEGORY_GAME).
+        val isLowPrivacyNeedCategory = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && appCategory == ApplicationInfo.CATEGORY_GAME) ||
+            appCategory == ApplicationInfo.CATEGORY_AUDIO ||
+            appCategory == ApplicationInfo.CATEGORY_VIDEO ||
+            appCategory == ApplicationInfo.CATEGORY_IMAGE ||
+            appCategory == ApplicationInfo.CATEGORY_NEWS
+        val mismatchedPerms = if (isLowPrivacyNeedCategory) {
+            detectedSensitive.filter {
+                it.permissionId in setOf(
+                    "android.permission.READ_SMS",
+                    "android.permission.RECEIVE_SMS",
+                    "android.permission.SEND_SMS",
+                    "android.permission.READ_CALL_LOG",
+                    "android.permission.BIND_ACCESSIBILITY_SERVICE",
+                    "android.permission.BIND_DEVICE_ADMIN",
+                    "android.permission.ACCESS_BACKGROUND_LOCATION"
+                )
+            }
+        } else {
+            emptyList()
+        }
+        if (mismatchedPerms.isNotEmpty()) {
+            adjustedScore += 15
+            riskReasons.add("Permission/category mismatch: app category does not normally require ${mismatchedPerms.joinToString { it.displayName }}.")
+        }
+
+        // 3. Genuinely dangerous permission combinations
+        val hasAccessibility = "android.permission.BIND_ACCESSIBILITY_SERVICE" in grantedIds
+        val hasOverlay = "android.permission.SYSTEM_ALERT_WINDOW" in grantedIds
+        val hasSmsAccess = "android.permission.READ_SMS" in grantedIds || "android.permission.RECEIVE_SMS" in grantedIds
+        val hasSendSms = "android.permission.SEND_SMS" in grantedIds
+        val hasContacts = "android.permission.READ_CONTACTS" in grantedIds
+        val hasInstallUnknown = "android.permission.REQUEST_INSTALL_PACKAGES" in grantedIds
+        val hasDeviceAdmin = "android.permission.BIND_DEVICE_ADMIN" in grantedIds
+
+        val hasDangerousCombo = (hasAccessibility && (hasOverlay || hasSmsAccess)) ||
+            (hasOverlay && hasInstallUnknown) ||
+            (hasDeviceAdmin && hasSmsAccess) ||
+            (hasSmsAccess && hasSendSms && hasContacts)
+
+        if (hasAccessibility && (hasOverlay || hasSmsAccess)) {
+            riskReasons.add("Dangerous combination: Accessibility Service combined with Overlay or SMS access.")
+        } else if (hasOverlay && hasInstallUnknown) {
+            adjustedScore += 10
+            riskReasons.add("Dangerous combination: Display Over Other Apps combined with Install Unknown Apps.")
+        } else if (hasDeviceAdmin && hasSmsAccess) {
+            adjustedScore += 10
+            riskReasons.add("Dangerous combination: Device Administrator combined with SMS access.")
+        } else if (hasSmsAccess && hasSendSms && hasContacts) {
+            adjustedScore += 10
+            riskReasons.add("Dangerous combination: Read/Send SMS combined with Contacts access.")
+        }
+
+        val cappedRiskScore = adjustedScore.coerceIn(0, 100)
 
         // Foreground-only Camera/Mic/Location on communication apps shouldn't auto-escalate to CRITICAL
         val hasInvasiveControlOrBackground = detectedSensitive.any {
@@ -253,17 +331,22 @@ class PrivacyAuditor(private val context: Context? = null) {
         }
 
         val riskLevel = when {
-            cappedRiskScore >= 50 && hasInvasiveControlOrBackground -> PrivacyRiskLevel.CRITICAL
+            (cappedRiskScore >= 50 && (hasInvasiveControlOrBackground || hasDangerousCombo || mismatchedPerms.isNotEmpty())) -> PrivacyRiskLevel.CRITICAL
             cappedRiskScore >= 30 -> PrivacyRiskLevel.HIGH
             cappedRiskScore >= 15 -> PrivacyRiskLevel.MEDIUM
             else -> PrivacyRiskLevel.LOW
         }
 
-        val recommendation = when (riskLevel) {
+        val baseRecommendation = when (riskLevel) {
             PrivacyRiskLevel.CRITICAL -> "App holds excessive high-risk permissions. Review and revoke unneeded permissions in App Settings."
             PrivacyRiskLevel.HIGH -> "App accesses sensitive device hardware or personal data. Ensure it comes from a verified developer."
             PrivacyRiskLevel.MEDIUM -> "App requests standard privacy-impacting capabilities."
             PrivacyRiskLevel.LOW -> "Minimal sensitive permission footprint."
+        }
+        val recommendation = if (riskReasons.isNotEmpty()) {
+            "${riskReasons.joinToString(" ")} $baseRecommendation"
+        } else {
+            baseRecommendation
         }
 
         return AppPrivacyProfile(
@@ -274,7 +357,8 @@ class PrivacyAuditor(private val context: Context? = null) {
             sensitivePermissions = detectedSensitive,
             riskScore = cappedRiskScore,
             riskLevel = riskLevel,
-            recommendation = recommendation
+            recommendation = recommendation,
+            riskReasons = riskReasons
         )
     }
 

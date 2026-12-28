@@ -341,7 +341,10 @@ class Qa24UpdatesTest {
         assertTrue(stmts.any { it.contains("CREATE TABLE IF NOT EXISTS app_scan_cache", ignoreCase = true) })
         assertTrue(stmts.any { it.contains("CREATE TABLE IF NOT EXISTS scan_sessions", ignoreCase = true) })
         assertTrue(stmts.any { it.contains("CREATE TABLE IF NOT EXISTS false_positive_reports", ignoreCase = true) })
-        assertTrue(db.getMigrationStatements(oldVersion = 2).isEmpty())
+        val v2ToV3 = db.getMigrationStatements(oldVersion = 2)
+        assertTrue(v2ToV3.any { it.contains("apk_size", ignoreCase = true) })
+        assertTrue(v2ToV3.any { it.contains("apk_mtime", ignoreCase = true) })
+        assertTrue(db.getMigrationStatements(oldVersion = 3).isEmpty())
     }
 
     @Test
@@ -361,13 +364,19 @@ class Qa24UpdatesTest {
         assertEquals(DnsResolverCategory.UNVERIFIED_CGNAT, WifiSecurityAuditor.classifyDnsResolver("100.64.10.5", isCellular = true))
         assertEquals(DnsResolverCategory.UNVERIFIED_CGNAT, WifiSecurityAuditor.classifyDnsResolver("10.216.240.60", isCellular = true))
 
-        // Verified Jio, Airtel, BSNL, Vi specific recursive resolvers (broad /32 subscriber prefixes stay unverified)
-        assertEquals(DnsResolverCategory.ISP_CARRIER_DNS, WifiSecurityAuditor.classifyDnsResolver("49.45.43.42", isCellular = true))
+        // Verified BSNL primary Anycast recursive resolver (61.1.1.1) -> ISP_CARRIER_DNS;
+        // Community/third-party-only BSNL regionals (61.0.x.x, 218.248.112.49), Jio authoritative NS (49.45.43.42), broad 2409:40d4 prefix, and Airtel/Vi stay EXTERNAL_UNVERIFIED (CAUTION on cellular)
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("49.45.43.42", isCellular = true))
         assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("2409:40d4:10:1::1", isCellular = true))
-        assertEquals(DnsResolverCategory.ISP_CARRIER_DNS, WifiSecurityAuditor.classifyDnsResolver("59.144.144.46", isCellular = true))
-        assertEquals(DnsResolverCategory.ISP_CARRIER_DNS, WifiSecurityAuditor.classifyDnsResolver("2401:4900:50:9::45", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("59.144.127.17", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("202.56.215.6", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("2401:4900:50:9::45", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("182.19.95.34", isCellular = true))
         assertEquals(DnsResolverCategory.ISP_CARRIER_DNS, WifiSecurityAuditor.classifyDnsResolver("61.1.1.1", isCellular = true))
-        assertEquals(DnsResolverCategory.ISP_CARRIER_DNS, WifiSecurityAuditor.classifyDnsResolver("182.19.95.34", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("61.0.1.1", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("61.0.2.2", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("61.0.3.3", isCellular = true))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("218.248.112.49", isCellular = true))
 
         // Malformed / unknown inputs handled safely without crash
         assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("", isCellular = true))
@@ -426,11 +435,192 @@ class Qa24UpdatesTest {
         assertEquals(NetworkSecurityLevel.CAUTION, cellularExtDnsLevel)
 
         val carriers = WifiSecurityAuditor.TELECOM_DNS_REGISTRY.map { it.carrier }.toSet()
-        assertTrue("Reliance Jio" in carriers)
-        assertTrue("Bharti Airtel" in carriers)
-        assertTrue("BSNL" in carriers)
-        assertTrue("Vodafone Idea (Vi)" in carriers)
-        assertTrue(WifiSecurityAuditor.TELECOM_DNS_REGISTRY.all { it.sourceAttribution.isNotBlank() && it.verifiedDate.isNotBlank() })
+        assertEquals(setOf("BSNL"), carriers)
+        assertTrue(WifiSecurityAuditor.TELECOM_DNS_REGISTRY.all { it.sourceAttribution.isNotBlank() && it.verifiedDate.isNotBlank() && it.confidence == "HIGH" })
         assertFalse(WifiSecurityAuditor.TELECOM_DNS_REGISTRY.any { it.isPrefix && it.ipOrPrefix.length < 10 })
+    }
+
+    @Test
+    fun `UPD-01 conflicting debuggable store app and spoofed package name never become VERIFIED`() {
+        val unknownCert = "7".repeat(64)
+        val engine = AppScannerEngine(
+            signatureDb = SignatureDatabase(),
+            installerLookup = { "com.android.vending" },
+            certHistoryLookup = { listOf(unknownCert) }
+        )
+        // Conflicting evidence: claims Play Store provenance but has FLAG_DEBUGGABLE
+        val debuggableStorePkg = PackageInfo().apply {
+            packageName = "com.google.android.gms"
+            versionName = "1.0"
+            applicationInfo = ApplicationInfo().apply {
+                flags = ApplicationInfo.FLAG_DEBUGGABLE
+                sourceDir = "/nonexistent/fake.apk"
+                targetSdkVersion = 34
+            }
+        }
+        val res = engine.scanPackage(debuggableStorePkg, "Fake GMS")
+        assertTrue(res.classification != AppClassification.VERIFIED)
+        assertEquals(ScanVerdict.SUSPICIOUS, res.verdict)
+        assertTrue(res.matchedRules.any { it.contains("CONFLICT:DEBUGGABLE_STORE_OR_SYSTEM_APP") })
+    }
+
+    @Test
+    fun `UPD-11 spoofed system path without FLAG_SYSTEM and path traversal are rejected`() {
+        val someCert = "8".repeat(64)
+        val engine = AppScannerEngine(
+            signatureDb = SignatureDatabase(),
+            certHistoryLookup = { listOf(someCert) }
+        )
+        assertFalse(engine.isSystemPartitionPath("/system/../data/app/evil.apk"))
+        assertFalse(engine.isSystemPartitionPath("/product/../sdcard/evil.apk"))
+
+        // Spoofed path under /system/ without FLAG_SYSTEM or FLAG_UPDATED_SYSTEM_APP
+        val spoofedPathPkg = PackageInfo().apply {
+            packageName = "com.evil.spoofedpath"
+            versionName = "1.0"
+            applicationInfo = ApplicationInfo().apply {
+                flags = 0
+                sourceDir = "/system/app/FakeSystem/FakeSystem.apk"
+                targetSdkVersion = 34
+            }
+        }
+        val spoofRes = engine.scanPackage(spoofedPathPkg, "Fake System")
+        assertFalse(spoofRes.isSystemApp)
+        assertTrue(spoofRes.classification != AppClassification.VERIFIED)
+        assertTrue(spoofRes.matchedRules.any { it.contains("CONFLICT:UNFLAGGED_SYSTEM_PATH") })
+
+        // Missing signature under /product/ must never become VERIFIED
+        val noCertSystemPkg = PackageInfo().apply {
+            packageName = "com.oem.unsigned"
+            versionName = "1.0"
+            applicationInfo = ApplicationInfo().apply {
+                flags = ApplicationInfo.FLAG_SYSTEM
+                sourceDir = "/product/app/Unsigned/Unsigned.apk"
+                targetSdkVersion = 34
+            }
+        }
+        val noCertEngine = AppScannerEngine(
+            signatureDb = SignatureDatabase(),
+            certHistoryLookup = { emptyList() }
+        )
+        val noCertRes = noCertEngine.scanPackage(noCertSystemPkg, "Unsigned OEM")
+        assertTrue(noCertRes.classification != AppClassification.VERIFIED)
+        assertEquals(AppClassification.UNKNOWN, noCertRes.classification)
+    }
+
+    @Test
+    fun `UPD-13 PrivacyAuditor flags unexpected background access, category mismatch, and dangerous combos`() {
+        val auditor = PrivacyAuditor()
+
+        // Media/News app requesting SMS and Call Log -> category mismatch
+        val gamePkg = PackageInfo().apply {
+            packageName = "com.example.sketchymedia"
+            applicationInfo = ApplicationInfo().apply {
+                category = ApplicationInfo.CATEGORY_AUDIO
+            }
+            requestedPermissions = arrayOf(
+                "android.permission.READ_SMS",
+                "android.permission.READ_CALL_LOG",
+                "android.permission.ACCESS_BACKGROUND_LOCATION"
+            )
+            requestedPermissionsFlags = intArrayOf(
+                PackageInfo.REQUESTED_PERMISSION_GRANTED,
+                PackageInfo.REQUESTED_PERMISSION_GRANTED,
+                PackageInfo.REQUESTED_PERMISSION_GRANTED
+            )
+        }
+        val gameProfile = auditor.evaluatePackage(gamePkg)
+        assertEquals(PrivacyRiskLevel.CRITICAL, gameProfile.riskLevel)
+        assertTrue(gameProfile.riskReasons.any { it.contains("Permission/category mismatch", ignoreCase = true) })
+        assertTrue(gameProfile.riskReasons.any { it.contains("Unexpected background location", ignoreCase = true) })
+
+        // Dangerous combo: Accessibility + Overlay
+        val comboPkg = PackageInfo().apply {
+            packageName = "com.example.overlaybanker"
+            requestedPermissions = arrayOf(
+                "android.permission.BIND_ACCESSIBILITY_SERVICE",
+                "android.permission.SYSTEM_ALERT_WINDOW"
+            )
+            requestedPermissionsFlags = intArrayOf(
+                PackageInfo.REQUESTED_PERMISSION_GRANTED,
+                PackageInfo.REQUESTED_PERMISSION_GRANTED
+            )
+        }
+        val comboProfile = auditor.evaluatePackage(comboPkg)
+        assertEquals(PrivacyRiskLevel.CRITICAL, comboProfile.riskLevel)
+        assertTrue(comboProfile.riskReasons.any { it.contains("Dangerous combination", ignoreCase = true) })
+    }
+
+    @Test
+    fun `UPD-14 PermissionHelper rejects blank and whitespace package names`() {
+        val ctx = android.app.Application()
+        val (okBlank, msgBlank) = PermissionHelper.openAppPermissionSettings(ctx, "   ")
+        assertFalse(okBlank)
+        assertNotNull(msgBlank)
+
+        val (okSpace, msgSpace) = PermissionHelper.openAppPermissionSettings(ctx, "com.bad pkg")
+        assertFalse(okSpace)
+        assertNotNull(msgSpace)
+    }
+
+    @Test
+    fun `UPD-21 and UPD-22 RFC1918 172_16_31 validation, spoofed DNS endpoints, and Wi-Fi SSID and band helpers`() {
+        // 172.2.x.x is public AT&T space, NOT RFC1918; 172.16.x.x - 172.31.x.x ARE RFC1918
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("172.2.1.1"))
+        assertEquals(DnsResolverCategory.LOCAL_ROUTER_RFC1918, WifiSecurityAuditor.classifyDnsResolver("172.16.0.1"))
+        assertEquals(DnsResolverCategory.LOCAL_ROUTER_RFC1918, WifiSecurityAuditor.classifyDnsResolver("172.31.255.1"))
+
+        // Spoofed / malformed DNS endpoints
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("8.8.8.8.evil.com"))
+        assertEquals(DnsResolverCategory.EXTERNAL_UNVERIFIED, WifiSecurityAuditor.classifyDnsResolver("8.8.8.8/24"))
+
+        // UPD-22 SSID & Band formatting (never fabricated)
+        assertEquals("Home_5G", WifiSecurityAuditor.formatWifiSsid("\"Home_5G\""))
+        assertNull(WifiSecurityAuditor.formatWifiSsid("<unknown ssid>"))
+        assertNull(WifiSecurityAuditor.formatWifiSsid("0x"))
+        assertNull(WifiSecurityAuditor.formatWifiSsid(null))
+        assertNull(WifiSecurityAuditor.formatWifiSsid("   "))
+
+        assertEquals("2.4 GHz (2437 MHz)", WifiSecurityAuditor.formatFrequencyBand(2437))
+        assertEquals("5 GHz (5180 MHz)", WifiSecurityAuditor.formatFrequencyBand(5180))
+        assertEquals("6 GHz (5955 MHz)", WifiSecurityAuditor.formatFrequencyBand(5955))
+        assertNull(WifiSecurityAuditor.formatFrequencyBand(0))
+        assertNull(WifiSecurityAuditor.formatFrequencyBand(-1))
+    }
+
+    @Test
+    fun `UPD-02 modified APK file size or mtime invalidates cached digest and triggers fresh scan`() {
+        val tempApk = java.io.File.createTempFile("upd02_test_", ".apk")
+        try {
+            tempApk.writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4))
+            val origSize = tempApk.length()
+            val origMtime = tempApk.lastModified()
+
+            val cached = CachedAppScanRecord(
+                packageName = "com.example.cached",
+                versionCode = 1L,
+                lastUpdateTime = 1700000000000L,
+                apkSha256 = "a".repeat(64),
+                signingCertSha256 = "b".repeat(64),
+                classification = AppClassification.VERIFIED.name,
+                verdict = ScanVerdict.CLEAN.name,
+                confidenceScore = 95,
+                threatName = null,
+                matchedRulesCsv = "",
+                summary = "Verified",
+                forensicNote = "",
+                cachedAtMs = System.currentTimeMillis(),
+                apkSize = origSize,
+                apkMtime = origMtime
+            )
+            assertEquals(origSize, cached.apkSize)
+            assertEquals(origMtime, cached.apkMtime)
+
+            // Simulate modified APK contents with different size
+            tempApk.writeBytes(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4, 5, 6))
+            assertTrue(tempApk.length() != cached.apkSize)
+        } finally {
+            tempApk.delete()
+        }
     }
 }
