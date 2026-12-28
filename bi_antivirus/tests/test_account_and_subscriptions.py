@@ -18,7 +18,7 @@ from bi_antivirus.core.account_client import WindowsAccountClient
 
 class AccountAndSubscriptionTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp_path = Path(self.tmp.name)
         self.db = AccountDatabase(self.tmp_path / "accounts.db")
         self.mock_email = MockEmailAdapter()
@@ -140,6 +140,120 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertEqual("FREE", summary["tier"])
         self.assertTrue(client.logout())
         self.assertFalse(client.get_current_account_summary()["signed_in"])
+
+    def test_resend_success_retry_and_rate_limit(self):
+        from unittest.mock import MagicMock, patch
+        import urllib.error
+
+        resend = ResendEmailAdapter(api_key="re_test_dummy_only", from_email="security@example.com")
+        self.assertTrue(resend.is_configured())
+
+        # 1. Transient 502 then 200 OK retry succeeds
+        ok_resp = MagicMock()
+        ok_resp.status = 200
+        ok_resp.__enter__ = lambda s: ok_resp
+        ok_resp.__exit__ = lambda s, *a: False
+
+        err_502 = urllib.error.HTTPError("https://api.resend.com/emails", 502, "Bad Gateway", {}, None)
+        with patch("urllib.request.urlopen", side_effect=[err_502, ok_resp]) as m_open:
+            ok, msg = resend.send_otp_email("u@example.com", "123456", "verify_email")
+            self.assertTrue(ok)
+            self.assertEqual(2, m_open.call_count)
+
+        # 2. Client 400 error does not retry
+        err_400 = urllib.error.HTTPError("https://api.resend.com/emails", 400, "Bad Request", {}, None)
+        with patch("urllib.request.urlopen", side_effect=[err_400]) as m_open2:
+            ok2, msg2 = resend.send_otp_email("u@example.com", "123456", "verify_email")
+            self.assertFalse(ok2)
+            self.assertEqual(1, m_open2.call_count)
+
+    def test_cross_platform_https_sync_and_error_states(self):
+        import datetime
+        import ipaddress
+        import ssl
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+        from bi_antivirus.backend.update_server import CentralUpdateBackend, CentralUpdateHTTPSServer
+
+        tls_dir = self.tmp_path / "tls"
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(priv.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now_dt - datetime.timedelta(minutes=5))
+            .not_valid_after(now_dt + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .sign(priv, hashes.SHA256())
+        )
+        cert_path = tls_dir / "cert.pem"
+        key_path = tls_dir / "key.pem"
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(
+            priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        )
+
+        backend = CentralUpdateBackend(backend_dir=self.tmp_path / "backend")
+        mock_email = MockEmailAdapter()
+        backend.accounts.email_adapter = mock_email
+
+        server = CentralUpdateHTTPSServer(backend, certfile=cert_path, keyfile=key_path, host="127.0.0.1", port=0)
+        port = server.start()
+        try:
+            ctx = ssl._create_unverified_context()
+            win_client = WindowsAccountClient(
+                data_dir=self.tmp_path / "win_remote",
+                backend_url=f"https://127.0.0.1:{port}",
+                ssl_context=ctx,
+            )
+            # Same-account registration + OTP + login
+            ok, _ = win_client.register("sync@example.com", "SyncStrong123!", "SyncUser")
+            self.assertTrue(ok)
+            otp = mock_email.sent_messages[-1]["otp_code"]
+            self.assertTrue(win_client.verify_otp("sync@example.com", otp)[0])
+            self.assertTrue(win_client.login("sync@example.com", "SyncStrong123!")[0])
+
+            # Second device/platform client logs into the exact same account
+            second_client = WindowsAccountClient(
+                data_dir=self.tmp_path / "android_sim",
+                backend_url=f"https://127.0.0.1:{port}",
+                ssl_context=ctx,
+            )
+            ok2, _ = second_client.login("sync@example.com", "SyncStrong123!")
+            self.assertTrue(ok2)
+            prof = second_client.get_current_account_summary()
+            self.assertEqual("sync@example.com", prof["email"])
+            self.assertEqual("FREE", prof["tier"])
+
+            # Invalid credentials & unauthorized request rejected
+            self.assertFalse(second_client.login("sync@example.com", "WrongPass999!")[0])
+            ok_unauth, _ = second_client._get_json("/api/v1/account/profile", token="invalid-token")
+            self.assertFalse(ok_unauth)
+
+            # Logout revokes session
+            self.assertTrue(win_client.logout())
+        finally:
+            server.stop()
+            try:
+                backend.db._conn.close()
+            except Exception:
+                pass
+
+        # Backend unavailable handled gracefully without crash
+        down_client = WindowsAccountClient(
+            data_dir=self.tmp_path / "win_down",
+            backend_url=f"https://127.0.0.1:{port}",
+        )
+        ok_down, res_down = down_client.login("sync@example.com", "SyncStrong123!")
+        self.assertFalse(ok_down)
+        self.assertIn("network error", res_down["error"].lower())
 
 
 if __name__ == "__main__":

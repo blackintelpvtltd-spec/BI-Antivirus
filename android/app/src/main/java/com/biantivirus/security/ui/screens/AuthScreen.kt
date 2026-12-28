@@ -23,7 +23,10 @@ import androidx.compose.ui.unit.sp
 import com.biantivirus.security.core.AccountManager
 import com.biantivirus.security.core.AccountUiState
 import com.biantivirus.security.ui.theme.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AuthScreen(
@@ -42,6 +45,8 @@ fun AuthScreen(
     var qaOtpHint by remember { mutableStateOf<String?>(null) }
     var cooldownSeconds by remember { mutableIntStateOf(0) }
     var otpPurpose by remember { mutableStateOf("verify_email") }
+    var isBusy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(cooldownSeconds) {
         if (cooldownSeconds > 0) {
@@ -97,11 +102,18 @@ fun AuthScreen(
                             Text("Email Verified • ${accountState.activePlanName}", color = StatusSafe, fontSize = 12.sp)
                         }
                         Button(
+                            enabled = !isBusy,
                             onClick = {
-                                accountManager.logout()
-                                onStateChanged()
-                                statusMessage = "Signed out safely."
-                                isError = false
+                                scope.launch {
+                                    isBusy = true
+                                    withContext(Dispatchers.IO) {
+                                        accountManager.logout()
+                                    }
+                                    onStateChanged()
+                                    statusMessage = "Signed out safely."
+                                    isError = false
+                                    isBusy = false
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                             modifier = Modifier.fillMaxWidth()
@@ -201,51 +213,56 @@ fun AuthScreen(
                         }
 
                         Button(
+                            enabled = !isBusy,
                             onClick = {
-                                when (mode) {
-                                    "REGISTER" -> {
-                                        val res = accountManager.register(emailInput, passwordInput, displayNameInput)
-                                        isError = !res.success
-                                        statusMessage = res.message
-                                        qaOtpHint = res.qaTestOtp
-                                        if (res.success) {
-                                            otpPurpose = "verify_email"
-                                            cooldownSeconds = 60
-                                            mode = "OTP"
+                                scope.launch {
+                                    isBusy = true
+                                    when (mode) {
+                                        "REGISTER" -> {
+                                            val res = withContext(Dispatchers.IO) { accountManager.register(emailInput, passwordInput, displayNameInput) }
+                                            isError = !res.success
+                                            statusMessage = res.message
+                                            qaOtpHint = res.qaTestOtp
+                                            if (res.success) {
+                                                otpPurpose = "verify_email"
+                                                cooldownSeconds = 60
+                                                mode = "OTP"
+                                            }
+                                        }
+                                        "OTP" -> {
+                                            val res = withContext(Dispatchers.IO) { accountManager.verifyOtp(emailInput, otpInput, otpPurpose) }
+                                            isError = !res.success
+                                            statusMessage = res.message
+                                            if (res.success) {
+                                                qaOtpHint = null
+                                                mode = "LOGIN"
+                                            }
+                                        }
+                                        "LOGIN" -> {
+                                            val res = withContext(Dispatchers.IO) { accountManager.login(emailInput, passwordInput) }
+                                            isError = !res.success
+                                            statusMessage = res.message
+                                            if (res.requiresEmailVerification) {
+                                                otpPurpose = "verify_email"
+                                                mode = "OTP"
+                                            } else if (res.success) {
+                                                passwordInput = ""
+                                                onStateChanged()
+                                            }
+                                        }
+                                        "RESET" -> {
+                                            val res = withContext(Dispatchers.IO) { accountManager.resetPasswordWithOtp(emailInput, otpInput, passwordInput) }
+                                            isError = !res.success
+                                            statusMessage = res.message
+                                            if (res.success) {
+                                                qaOtpHint = null
+                                                passwordInput = ""
+                                                otpInput = ""
+                                                mode = "LOGIN"
+                                            }
                                         }
                                     }
-                                    "OTP" -> {
-                                        val res = accountManager.verifyOtp(emailInput, otpInput, otpPurpose)
-                                        isError = !res.success
-                                        statusMessage = res.message
-                                        if (res.success) {
-                                            qaOtpHint = null
-                                            mode = "LOGIN"
-                                        }
-                                    }
-                                    "LOGIN" -> {
-                                        val res = accountManager.login(emailInput, passwordInput)
-                                        isError = !res.success
-                                        statusMessage = res.message
-                                        if (res.requiresEmailVerification) {
-                                            otpPurpose = "verify_email"
-                                            mode = "OTP"
-                                        } else if (res.success) {
-                                            passwordInput = ""
-                                            onStateChanged()
-                                        }
-                                    }
-                                    "RESET" -> {
-                                        val res = accountManager.resetPasswordWithOtp(emailInput, otpInput, passwordInput)
-                                        isError = !res.success
-                                        statusMessage = res.message
-                                        if (res.success) {
-                                            qaOtpHint = null
-                                            passwordInput = ""
-                                            otpInput = ""
-                                            mode = "LOGIN"
-                                        }
-                                    }
+                                    isBusy = false
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
@@ -263,14 +280,18 @@ fun AuthScreen(
 
                         if (mode == "OTP" || mode == "RESET") {
                             OutlinedButton(
-                                enabled = cooldownSeconds == 0,
+                                enabled = cooldownSeconds == 0 && !isBusy,
                                 onClick = {
-                                    val purpose = if (mode == "RESET") "password_reset" else "verify_email"
-                                    val disp = accountManager.sendOtp(emailInput, purpose)
-                                    isError = !disp.success
-                                    statusMessage = disp.message
-                                    qaOtpHint = disp.qaTestOtp
-                                    if (disp.cooldownRemainingSeconds > 0) cooldownSeconds = disp.cooldownRemainingSeconds
+                                    scope.launch {
+                                        isBusy = true
+                                        val purpose = if (mode == "RESET") "password_reset" else "verify_email"
+                                        val disp = withContext(Dispatchers.IO) { accountManager.sendOtp(emailInput, purpose) }
+                                        isError = !disp.success
+                                        statusMessage = disp.message
+                                        qaOtpHint = disp.qaTestOtp
+                                        if (disp.cooldownRemainingSeconds > 0) cooldownSeconds = disp.cooldownRemainingSeconds
+                                        isBusy = false
+                                    }
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {

@@ -2,6 +2,12 @@ package com.biantivirus.security.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
@@ -72,6 +78,7 @@ class AccountManager(
         private const val KEY_EMAIL_VERIFIED = "acc_email_verified"
         private const val KEY_SIGNED_IN = "acc_signed_in"
         private const val KEY_SESSION_HASH = "acc_session_hash"
+        private const val KEY_REMOTE_SESSION_TOKEN = "acc_remote_session_token"
         private const val KEY_PLAN_TIER = "acc_plan_tier"
         private const val KEY_BACKEND_URL = "acc_backend_url"
         private const val KEY_FAILED_LOGINS = "acc_failed_logins"
@@ -130,7 +137,8 @@ class AccountManager(
     fun getUiState(licenseSummary: LicenseStatusSummary? = null): AccountUiState {
         val signedIn = getBool(KEY_SIGNED_IN, false)
         val email = getStr(KEY_EMAIL).ifBlank { null }
-        val edition = if (licenseSummary?.isPremium == true) Edition.PREMIUM else Edition.FREE
+        val storedTier = getStr(KEY_PLAN_TIER, Edition.FREE.name)
+        val edition = if (licenseSummary?.isPremium == true || storedTier == Edition.PREMIUM.name) Edition.PREMIUM else Edition.FREE
         val planName = if (edition == Edition.PREMIUM) "BI Antivirus Premium" else "BI Antivirus Free Plan"
         val backendUrl = getBackendBaseUrl()
         return AccountUiState(
@@ -145,6 +153,70 @@ class AccountManager(
         )
     }
 
+    private fun httpJsonRequest(
+        method: String,
+        path: String,
+        payload: JSONObject? = null,
+        bearerToken: String = ""
+    ): Pair<Int, JSONObject> {
+        val base = getBackendBaseUrl()
+        if (base.isBlank()) {
+            return 0 to JSONObject().put("error", "Backend URL not configured.")
+        }
+        return try {
+            val conn = (URL("$base$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Accept", "application/json")
+                if (bearerToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $bearerToken")
+                }
+                if (payload != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+            }
+            if (payload != null) {
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val raw = if (stream != null) BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() } else "{}"
+            val json = try { JSONObject(raw.ifBlank { "{}" }) } catch (_: Exception) { JSONObject() }
+            conn.disconnect()
+            code to json
+        } catch (e: Exception) {
+            -1 to JSONObject().put("error", "Network unavailable: ${e.javaClass.simpleName}")
+        }
+    }
+
+    fun syncProfile(): AuthActionResult {
+        val base = getBackendBaseUrl()
+        if (base.isBlank()) {
+            return AuthActionResult(true, "Local QA mode active.")
+        }
+        val token = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (token.isBlank()) {
+            return AuthActionResult(false, "Sign in required to sync profile.")
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/account/profile", null, bearerToken = token)
+        return if (code in 200..299) {
+            putStr(KEY_EMAIL, json.optString("email", getStr(KEY_EMAIL)))
+            putStr(KEY_DISPLAY_NAME, json.optString("display_name", getStr(KEY_DISPLAY_NAME)))
+            putBool(KEY_EMAIL_VERIFIED, json.optBoolean("email_verified", true))
+            val tier = json.optString("tier", Edition.FREE.name)
+            putStr(KEY_PLAN_TIER, if (tier == "PREMIUM") Edition.PREMIUM.name else Edition.FREE.name)
+            AuthActionResult(true, "Profile and Free/Premium plan synchronized.")
+        } else if (code == 401) {
+            putStr(KEY_REMOTE_SESSION_TOKEN, "")
+            putBool(KEY_SIGNED_IN, false)
+            AuthActionResult(false, json.optString("error", "Session expired. Please sign in again."))
+        } else {
+            AuthActionResult(false, json.optString("error", "Failed to sync profile."))
+        }
+    }
+
     fun register(email: String, password: String, displayName: String = ""): AuthActionResult {
         val cleanEmail = email.trim().lowercase(Locale.ROOT)
         if (!EMAIL_REGEX.matches(cleanEmail)) {
@@ -152,6 +224,26 @@ class AccountManager(
         }
         if (password.length < 8) {
             return AuthActionResult(false, "Password must be at least 8 characters.")
+        }
+        if (getBackendBaseUrl().isNotBlank()) {
+            val body = JSONObject()
+                .put("email", cleanEmail)
+                .put("password", password)
+                .put("display_name", displayName.trim().take(64))
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/register", body)
+            if (code in 200..299) {
+                putStr(KEY_EMAIL, cleanEmail)
+                putStr(KEY_DISPLAY_NAME, displayName.trim().take(64))
+                putBool(KEY_EMAIL_VERIFIED, false)
+                putBool(KEY_SIGNED_IN, false)
+                putStr(KEY_PLAN_TIER, Edition.FREE.name)
+                return AuthActionResult(
+                    success = true,
+                    message = json.optString("message", "Account created on Free Plan. Verify email with 6-digit OTP."),
+                    requiresEmailVerification = true
+                )
+            }
+            return AuthActionResult(false, json.optString("error", "Registration failed."))
         }
         val existing = getStr(KEY_EMAIL)
         if (existing.isNotEmpty() && existing == cleanEmail) {
@@ -183,6 +275,23 @@ class AccountManager(
         val cleanEmail = email.trim().lowercase(Locale.ROOT)
         if (purpose != "verify_email" && purpose != "password_reset") {
             return OtpDispatchResult(false, "Invalid verification purpose.")
+        }
+        if (getBackendBaseUrl().isNotBlank()) {
+            val body = JSONObject().put("email", cleanEmail).put("purpose", purpose)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/send", body)
+            return if (code in 200..299) {
+                OtpDispatchResult(
+                    success = true,
+                    message = json.optString("message", "6-digit verification code sent."),
+                    cooldownRemainingSeconds = json.optInt("cooldown_seconds", 60)
+                )
+            } else {
+                OtpDispatchResult(
+                    success = false,
+                    message = json.optString("error", "Unable to send verification code."),
+                    cooldownRemainingSeconds = json.optInt("cooldown_seconds", 0)
+                )
+            }
         }
         if (getStr(KEY_EMAIL) != cleanEmail) {
             return OtpDispatchResult(true, "If an account exists, a 6-digit code has been prepared.")
@@ -226,6 +335,16 @@ class AccountManager(
         if (cleanOtp.length != 6 || !cleanOtp.all { it.isDigit() }) {
             return AuthActionResult(false, "Enter the 6-digit numeric verification code.")
         }
+        if (getBackendBaseUrl().isNotBlank()) {
+            val body = JSONObject().put("email", cleanEmail).put("otp_code", cleanOtp).put("purpose", purpose)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/verify", body)
+            return if (code in 200..299) {
+                if (purpose == "verify_email") putBool(KEY_EMAIL_VERIFIED, true)
+                AuthActionResult(true, "Email verification successful.")
+            } else {
+                AuthActionResult(false, json.optString("error", "Verification failed."))
+            }
+        }
         if (getStr(KEY_EMAIL) != cleanEmail || getStr(KEY_OTP_PURPOSE) != purpose || getBool(KEY_OTP_CONSUMED, true)) {
             return AuthActionResult(false, "No active verification code. Request a new code.")
         }
@@ -263,6 +382,29 @@ class AccountManager(
 
     fun login(email: String, password: String): AuthActionResult {
         val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        if (getBackendBaseUrl().isNotBlank()) {
+            val body = JSONObject().put("email", cleanEmail).put("password", password)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/login", body)
+            return if (code in 200..299) {
+                val tok = json.optString("session_token", "")
+                val userObj = json.optJSONObject("user")
+                val subObj = json.optJSONObject("subscription")
+                putStr(KEY_EMAIL, userObj?.optString("email", cleanEmail) ?: cleanEmail)
+                putStr(KEY_DISPLAY_NAME, userObj?.optString("display_name", "") ?: "")
+                putBool(KEY_EMAIL_VERIFIED, userObj?.optBoolean("email_verified", true) ?: true)
+                putStr(KEY_PLAN_TIER, subObj?.optString("tier", Edition.FREE.name) ?: Edition.FREE.name)
+                putStr(KEY_REMOTE_SESSION_TOKEN, tok)
+                putStr(KEY_SESSION_HASH, if (tok.isNotBlank()) sha256Hex(tok) else "")
+                putBool(KEY_SIGNED_IN, tok.isNotBlank())
+                AuthActionResult(true, "Signed in successfully on BI Antivirus ${subObj?.optString("tier", "FREE")} Plan.")
+            } else {
+                AuthActionResult(
+                    success = false,
+                    message = json.optString("error", "Sign in failed."),
+                    requiresEmailVerification = json.optBoolean("email_verification_required", false)
+                )
+            }
+        }
         if (getStr(KEY_EMAIL) != cleanEmail) {
             return AuthActionResult(false, "Invalid email or password.")
         }
@@ -300,6 +442,22 @@ class AccountManager(
         if (newPassword.length < 8) {
             return AuthActionResult(false, "New password must be at least 8 characters.")
         }
+        if (getBackendBaseUrl().isNotBlank()) {
+            val cleanEmail = email.trim().lowercase(Locale.ROOT)
+            val body = JSONObject()
+                .put("email", cleanEmail)
+                .put("otp_code", otpCode.trim())
+                .put("new_password", newPassword)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/password-reset/confirm", body)
+            return if (code in 200..299) {
+                putStr(KEY_REMOTE_SESSION_TOKEN, "")
+                putStr(KEY_SESSION_HASH, "")
+                putBool(KEY_SIGNED_IN, false)
+                AuthActionResult(true, json.optString("message", "Password reset complete. Sign in with your new password."))
+            } else {
+                AuthActionResult(false, json.optString("error", "Password reset failed."))
+            }
+        }
         val verifyRes = verifyOtp(email, otpCode, purpose = "password_reset")
         if (!verifyRes.success) return verifyRes
 
@@ -314,6 +472,11 @@ class AccountManager(
     }
 
     fun logout() {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isNotBlank() && tok.isNotBlank()) {
+            httpJsonRequest("POST", "/api/v1/auth/logout", JSONObject(), bearerToken = tok)
+        }
+        putStr(KEY_REMOTE_SESSION_TOKEN, "")
         putStr(KEY_SESSION_HASH, "")
         putBool(KEY_SIGNED_IN, false)
     }

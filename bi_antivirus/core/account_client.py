@@ -110,10 +110,23 @@ class WindowsAccountClient:
             return self._post_json("/api/v1/auth/register", {"email": email, "password": password, "display_name": display_name})
         return self._get_local_service().register(email=email, password=password, display_name=display_name)
 
+    def send_otp(self, email: str, purpose: str = "verify_email") -> Tuple[bool, Dict[str, Any]]:
+        if self.backend_url:
+            return self._post_json("/api/v1/auth/otp/send", {"email": email, "purpose": purpose})
+        return self._get_local_service().send_otp(email=email, purpose=purpose)
+
     def verify_otp(self, email: str, otp_code: str, purpose: str = "verify_email") -> Tuple[bool, Dict[str, Any]]:
         if self.backend_url:
             return self._post_json("/api/v1/auth/otp/verify", {"email": email, "otp_code": otp_code, "purpose": purpose})
         return self._get_local_service().verify_otp(email=email, otp_code=otp_code, purpose=purpose)
+
+    def reset_password(self, email: str, otp_code: str, new_password: str) -> Tuple[bool, Dict[str, Any]]:
+        if self.backend_url:
+            return self._post_json(
+                "/api/v1/auth/password-reset/confirm",
+                {"email": email, "otp_code": otp_code, "new_password": new_password},
+            )
+        return self._get_local_service().confirm_password_reset(email=email, otp_code=otp_code, new_password=new_password)
 
     def login(self, email: str, password: str) -> Tuple[bool, Dict[str, Any]]:
         ok, res = (

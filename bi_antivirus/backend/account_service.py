@@ -18,6 +18,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,14 +83,26 @@ class ResendEmailAdapter(EmailProviderAdapter):
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                if 200 <= resp.status < 300:
-                    return True, "Verification code sent via Resend."
-                return False, f"Email provider returned HTTP {resp.status}."
-        except Exception as exc:
-            logger.warning("Resend delivery failed: %s", type(exc).__name__)
-            return False, "Email delivery failed. Please try again later."
+        last_err = "Email delivery failed. Please try again later."
+        for attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    if 200 <= resp.status < 300:
+                        return True, "Verification code sent via Resend."
+                    if resp.status < 500:
+                        return False, f"Email provider rejected request (HTTP {resp.status})."
+                    last_err = f"Email provider temporary error (HTTP {resp.status})."
+            except urllib.error.HTTPError as exc:
+                logger.warning("Resend HTTP error: %s", exc.code)
+                if exc.code < 500 and exc.code != 429:
+                    return False, f"Email provider rejected request (HTTP {exc.code})."
+                last_err = f"Email provider temporary error (HTTP {exc.code})."
+            except Exception as exc:
+                logger.warning("Resend delivery failed (attempt %d): %s", attempt + 1, type(exc).__name__)
+                last_err = "Email provider temporarily unavailable. Please try again later."
+            if attempt == 0:
+                time.sleep(0.2)
+        return False, last_err
 
 
 class MockEmailAdapter(EmailProviderAdapter):

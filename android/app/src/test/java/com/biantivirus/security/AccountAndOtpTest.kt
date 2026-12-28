@@ -102,4 +102,73 @@ class AccountAndOtpTest {
         assertTrue(mgr.getUiState().backendConfigured)
         assertNull(mgr.sendOtp("nobody@example.com").qaTestOtp)
     }
+
+    @Test
+    fun `remote HTTP backend registration, OTP, login, profile sync, logout, and unavailable error handling`() {
+        val ss = java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = ss.localPort
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val worker = Thread {
+            while (running.get()) {
+                try {
+                    val sock = ss.accept()
+                    sock.use { s ->
+                        val reader = s.getInputStream().bufferedReader()
+                        val reqLine = reader.readLine() ?: ""
+                        var line = reader.readLine()
+                        var contentLen = 0
+                        while (!line.isNullOrEmpty()) {
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLen = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                            }
+                            line = reader.readLine()
+                        }
+                        if (contentLen > 0) {
+                            val buf = CharArray(contentLen)
+                            reader.read(buf, 0, contentLen)
+                        }
+                        val (status, body) = when {
+                            reqLine.contains("/api/v1/auth/register") -> 201 to """{"email":"remote@example.com","plan":"FREE","message":"Registered on Free Plan"}"""
+                            reqLine.contains("/api/v1/auth/otp/verify") -> 200 to """{"verified":true}"""
+                            reqLine.contains("/api/v1/auth/login") -> 200 to """{"session_token":"tok_abc123","user":{"email":"remote@example.com","display_name":"RemoteUser","email_verified":true},"subscription":{"tier":"FREE"}}"""
+                            reqLine.contains("/api/v1/account/profile") -> 200 to """{"email":"remote@example.com","display_name":"RemoteUser","email_verified":true,"tier":"FREE"}"""
+                            reqLine.contains("/api/v1/auth/logout") -> 200 to """{"revoked":true}"""
+                            else -> 404 to """{"error":"Not found"}"""
+                        }
+                        val resp = "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                        s.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                        s.getOutputStream().flush()
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+
+        try {
+            val mgr = AccountManager(context = null)
+            assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
+            assertTrue(mgr.register("remote@example.com", "StrongPass123!", "RemoteUser").success)
+            assertTrue(mgr.verifyOtp("remote@example.com", "123456", "verify_email").success)
+            assertTrue(mgr.login("remote@example.com", "StrongPass123!").success)
+            assertTrue(mgr.syncProfile().success)
+            val ui = mgr.getUiState()
+            assertTrue(ui.isSignedIn)
+            assertEquals("remote@example.com", ui.email)
+            assertEquals(Edition.FREE, ui.edition)
+            mgr.logout()
+            assertFalse(mgr.getUiState().isSignedIn)
+        } finally {
+            running.set(false)
+            try { ss.close() } catch (_: Exception) {}
+        }
+
+        // Backend unavailable returns safe error without crash
+        val downMgr = AccountManager(context = null)
+        assertTrue(downMgr.setBackendBaseUrl("http://127.0.0.1:$port"))
+        val downRes = downMgr.login("remote@example.com", "StrongPass123!")
+        assertFalse(downRes.success)
+        assertTrue(downRes.message.contains("Network unavailable", ignoreCase = true))
+    }
 }

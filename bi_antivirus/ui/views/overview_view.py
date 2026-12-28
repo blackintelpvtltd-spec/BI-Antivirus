@@ -47,6 +47,10 @@ class OverviewView(tk.Frame):
             if hasattr(scan_v, "_open_activation_dialog"):
                 self.after(50, scan_v._open_activation_dialog)
 
+    def _open_account_dialog(self) -> None:
+        from bi_antivirus.ui.views.account_dialog import AccountDialog
+        AccountDialog(self)
+
     def _open_rocket_boost(self) -> None:
         from bi_antivirus.ui.views.rocket_boost_view import RocketBoostDialog
         RocketBoostDialog(self, self.engine)
@@ -123,7 +127,15 @@ class OverviewView(tk.Frame):
             style="Secondary.TButton",
             command=self._open_membership,
         )
-        self.btn_membership.pack(side="left")
+        self.btn_membership.pack(side="left", padx=(0, 8))
+
+        self.btn_account = ttk.Button(
+            w_right,
+            text="👤 Account",
+            style="Secondary.TButton",
+            command=self._open_account_dialog,
+        )
+        self.btn_account.pack(side="left")
 
         # 1. Main Protection Hero Banner
         hero_frame = tk.Frame(self, bg=THEME["bg_panel"], padx=20, pady=14)
