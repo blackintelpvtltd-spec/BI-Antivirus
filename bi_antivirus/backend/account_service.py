@@ -1,0 +1,697 @@
+"""
+BI Antivirus - Secure Account, 6-Digit Email OTP, Subscription Entitlements,
+Email Provider Adapter (Resend / Mock QA), and SQLite Persistence.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("bi_antivirus.backend.account_service")
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+OTP_EXPIRY_SECONDS = 300
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_ATTEMPTS = 5
+LOGIN_MAX_FAILED_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 300
+SESSION_TTL_SECONDS = 86400 * 7
+PBKDF2_ITERATIONS = 200_000
+
+
+class EmailProviderAdapter:
+    """Abstract email delivery adapter (never embeds provider API keys in source)."""
+
+    mode_name: str = "UNCONFIGURED"
+
+    def send_otp_email(self, to_email: str, otp_code: str, purpose: str) -> Tuple[bool, str]:
+        raise NotImplementedError
+
+
+class ResendEmailAdapter(EmailProviderAdapter):
+    """Resend HTTPS email adapter configured strictly via environment variables."""
+
+    mode_name = "RESEND_LIVE"
+
+    def __init__(self, api_key: Optional[str] = None, from_email: Optional[str] = None):
+        self.api_key = (api_key or os.environ.get("BI_RESEND_API_KEY", "")).strip()
+        self.from_email = (from_email or os.environ.get("BI_EMAIL_FROM", "")).strip()
+
+    def is_configured(self) -> bool:
+        return bool(self.api_key and self.from_email)
+
+    def send_otp_email(self, to_email: str, otp_code: str, purpose: str) -> Tuple[bool, str]:
+        if not self.is_configured():
+            return False, "Resend credentials (BI_RESEND_API_KEY / BI_EMAIL_FROM) are not configured."
+        subject = (
+            "BI Antivirus — Verify Your Email"
+            if purpose == "verify_email"
+            else "BI Antivirus — Password Reset Verification Code"
+        )
+        body = {
+            "from": self.from_email,
+            "to": [to_email],
+            "subject": subject,
+            "text": (
+                f"Your BI Antivirus 6-digit verification code is: {otp_code}\n\n"
+                f"This code expires in 5 minutes. Never share this code with anyone."
+            ),
+        }
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "Verification code sent via Resend."
+                return False, f"Email provider returned HTTP {resp.status}."
+        except Exception as exc:
+            logger.warning("Resend delivery failed: %s", type(exc).__name__)
+            return False, "Email delivery failed. Please try again later."
+
+
+class MockEmailAdapter(EmailProviderAdapter):
+    """Local QA/test-mode email adapter (records dispatches in memory without claiming live delivery)."""
+
+    mode_name = "MOCK_TEST_MODE"
+
+    def __init__(self):
+        self.sent_messages: List[Dict[str, Any]] = []
+
+    def send_otp_email(self, to_email: str, otp_code: str, purpose: str) -> Tuple[bool, str]:
+        self.sent_messages.append(
+            {
+                "to_email": to_email,
+                "otp_code": otp_code,
+                "purpose": purpose,
+                "sent_at": time.time(),
+            }
+        )
+        return True, "Mock test-mode OTP queued (live email delivery requires BI_RESEND_API_KEY + BI_EMAIL_FROM)."
+
+
+class PaymentProviderAdapter:
+    """Configurable payment adapter; keeps paid plans inactive until owner supplies pricing & credentials."""
+
+    mode_name: str = "TEST_MODE_UNCONFIGURED"
+
+    def verify_purchase_receipt(self, user_id: int, plan_id: str, receipt_token: str) -> Tuple[bool, str]:
+        return False, "Paid subscription checkout is inactive until official pricing and payment credentials are configured."
+
+
+@dataclass
+class SubscriptionPlan:
+    plan_id: str
+    name: str
+    tier: str  # FREE or PREMIUM
+    active: bool
+    price_display: Optional[str]  # Never invented; None until owner provides pricing
+    billing_period: Optional[str]
+    benefits: List[str]
+
+
+class AccountDatabase:
+    """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
+
+    SCHEMA_VERSION = 2
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_and_migrate()
+
+    @contextlib.contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _init_and_migrate(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER PRIMARY KEY)")
+            row = conn.execute("SELECT MAX(version) AS v FROM schema_meta").fetchone()
+            current = int(row["v"]) if row and row["v"] is not None else 0
+
+            if current < 1:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT UNIQUE NOT NULL,
+                        display_name TEXT NOT NULL DEFAULT '',
+                        password_hash TEXT NOT NULL,
+                        password_salt TEXT NOT NULL,
+                        email_verified INTEGER NOT NULL DEFAULT 0,
+                        failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+                        locked_until REAL NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS email_otps (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT NOT NULL,
+                        purpose TEXT NOT NULL,
+                        otp_hash TEXT NOT NULL,
+                        otp_salt TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        max_attempts INTEGER NOT NULL DEFAULT 5,
+                        expires_at REAL NOT NULL,
+                        created_at REAL NOT NULL,
+                        consumed INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        session_hash TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        expires_at REAL NOT NULL,
+                        created_at REAL NOT NULL,
+                        revoked INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS subscriptions (
+                        user_id INTEGER PRIMARY KEY,
+                        plan_id TEXT NOT NULL,
+                        tier TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        license_token_hash TEXT NOT NULL DEFAULT '',
+                        activated_at REAL NOT NULL,
+                        expires_at REAL NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS account_audit_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        details TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS rate_limits (
+                        bucket_key TEXT PRIMARY KEY,
+                        count INTEGER NOT NULL,
+                        window_start REAL NOT NULL
+                    );
+                    """
+                )
+            if current < 2:
+                # Non-destructive v1 -> v2 migration: add recovery_hint column if missing
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+                if "recovery_version" not in cols:
+                    conn.execute("ALTER TABLE users ADD COLUMN recovery_version INTEGER NOT NULL DEFAULT 1")
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
+            conn.commit()
+
+    def backup_database(self, backup_path: Path) -> Path:
+        backup_path = Path(backup_path)
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._connect() as src, contextlib.closing(sqlite3.connect(str(backup_path))) as dst:
+            src.backup(dst)
+        return backup_path
+
+    @staticmethod
+    def restore_database(backup_path: Path, target_path: Path) -> Path:
+        backup_path = Path(backup_path)
+        target_path = Path(target_path)
+        if not backup_path.exists():
+            raise FileNotFoundError(f"Backup not found: {backup_path}")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(backup_path, target_path)
+        return target_path
+
+
+class AccountService:
+    """Backend service for account auth, 6-digit OTP lifecycle, sessions, and subscriptions."""
+
+    def __init__(
+        self,
+        db: AccountDatabase,
+        email_adapter: Optional[EmailProviderAdapter] = None,
+        payment_adapter: Optional[PaymentProviderAdapter] = None,
+        session_secret: Optional[bytes] = None,
+        premium_plans_json: Optional[str] = None,
+    ):
+        self.db = db
+        if email_adapter is not None:
+            self.email_adapter = email_adapter
+        else:
+            resend = ResendEmailAdapter()
+            self.email_adapter = resend if resend.is_configured() else MockEmailAdapter()
+        self.payment_adapter = payment_adapter or PaymentProviderAdapter()
+        self._session_secret = session_secret or secrets.token_bytes(32)
+        self._premium_plans_json = premium_plans_json or os.environ.get("BI_PREMIUM_PLANS_JSON", "")
+
+    @staticmethod
+    def _normalize_email(email: str) -> str:
+        return (email or "").strip().lower()
+
+    @staticmethod
+    def _hash_password(password: str, salt_hex: str) -> str:
+        return hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt_hex.encode("utf-8"),
+            PBKDF2_ITERATIONS,
+        ).hex()
+
+    @staticmethod
+    def _hash_otp(otp_code: str, salt_hex: str, email: str, purpose: str) -> str:
+        payload = f"{email}:{purpose}:{otp_code}".encode("utf-8")
+        return hmac.new(salt_hex.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+    def _hash_session_token(self, token: str) -> str:
+        return hmac.new(self._session_secret, token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _check_rate_limit(self, conn: sqlite3.Connection, bucket_key: str, max_hits: int, window_sec: float, now: float) -> bool:
+        row = conn.execute("SELECT count, window_start FROM rate_limits WHERE bucket_key = ?", (bucket_key,)).fetchone()
+        if not row or (now - float(row["window_start"])) > window_sec:
+            conn.execute(
+                "INSERT OR REPLACE INTO rate_limits(bucket_key, count, window_start) VALUES (?, 1, ?)",
+                (bucket_key, now),
+            )
+            return True
+        if int(row["count"]) >= max_hits:
+            return False
+        conn.execute("UPDATE rate_limits SET count = count + 1 WHERE bucket_key = ?", (bucket_key,))
+        return True
+
+    def _audit(self, conn: sqlite3.Connection, email: str, event_type: str, details: str, now: float) -> None:
+        conn.execute(
+            "INSERT INTO account_audit_log(email, event_type, details, created_at) VALUES (?, ?, ?, ?)",
+            (email, event_type, details, now),
+        )
+
+    def get_plan_catalog(self) -> List[Dict[str, Any]]:
+        plans: List[Dict[str, Any]] = [
+            {
+                "plan_id": "free_standard",
+                "name": "BI Antivirus Free Plan",
+                "tier": "FREE",
+                "active": True,
+                "price_display": "Free",
+                "billing_period": "Ongoing",
+                "benefits": [
+                    "On-demand App & File Malware Scanning (up to 5 scans/day)",
+                    "Trusted Developer Certificate Verification",
+                    "Privacy Permission Auditor & Quarantine Vault",
+                    "Wi-Fi & DNS Security Checks",
+                ],
+            }
+        ]
+        # Configurable Premium plan architecture — never invent prices; stay inactive unless owner configures them
+        if self._premium_plans_json.strip():
+            try:
+                loaded = json.loads(self._premium_plans_json)
+                if isinstance(loaded, list):
+                    for item in loaded:
+                        if isinstance(item, dict) and item.get("plan_id") and item.get("name"):
+                            plans.append(item)
+                    return plans
+            except Exception:
+                pass
+        plans.append(
+            {
+                "plan_id": "premium_configurable",
+                "name": "BI Antivirus Premium",
+                "tier": "PREMIUM",
+                "active": False,
+                "price_display": None,
+                "billing_period": None,
+                "pricing_configured": False,
+                "benefits": [
+                    "Unlimited Daily Malware & Storage Scans",
+                    "Priority Signed Threat Intelligence Updates",
+                    "Configurable Enterprise & Multi-Device Entitlements",
+                ],
+            }
+        )
+        return plans
+
+    def register(
+        self,
+        email: str,
+        password: str,
+        display_name: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        clean_email = self._normalize_email(email)
+        if not EMAIL_RE.match(clean_email):
+            return False, {"error": "Please enter a valid email address."}
+        if not password or len(password) < 8:
+            return False, {"error": "Password must be at least 8 characters."}
+
+        now = now_ts if now_ts is not None else time.time()
+        salt = secrets.token_hex(16)
+        pw_hash = self._hash_password(password, salt)
+
+        with self.db._lock, self.db._connect() as conn:
+            if not self._check_rate_limit(conn, f"reg:{clean_email}", max_hits=5, window_sec=3600, now=now):
+                return False, {"error": "Too many registration attempts. Please try again later."}
+            existing = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if existing:
+                return False, {"error": "An account with this email already exists."}
+
+            cur = conn.execute(
+                """
+                INSERT INTO users(email, display_name, password_hash, password_salt, email_verified, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?)
+                """,
+                (clean_email, display_name.strip()[:64], pw_hash, salt, now, now),
+            )
+            user_id = cur.lastrowid
+            # Automatically activate Free Plan for every newly registered user (never paid plan)
+            conn.execute(
+                """
+                INSERT INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at)
+                VALUES (?, 'free_standard', 'FREE', 'ACTIVE', ?, 0)
+                """,
+                (user_id, now),
+            )
+            self._audit(conn, clean_email, "REGISTER", "Account created with Free Plan", now)
+            conn.commit()
+
+        otp_ok, otp_res = self.send_otp(clean_email, purpose="verify_email", now_ts=now)
+        return True, {
+            "email": clean_email,
+            "email_verified": False,
+            "plan": "FREE",
+            "otp_dispatched": otp_ok,
+            "delivery_mode": self.email_adapter.mode_name,
+            "message": otp_res.get("message", "Account registered. Verify email with 6-digit OTP."),
+        }
+
+    def send_otp(
+        self,
+        email: str,
+        purpose: str = "verify_email",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        clean_email = self._normalize_email(email)
+        if purpose not in ("verify_email", "password_reset"):
+            return False, {"error": "Invalid OTP purpose."}
+        now = now_ts if now_ts is not None else time.time()
+
+        with self.db._lock, self.db._connect() as conn:
+            user = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if not user:
+                # Generic response to prevent email enumeration
+                return True, {"message": "If an account exists for this email, a 6-digit verification code has been issued."}
+
+            if not self._check_rate_limit(conn, f"otp_hour:{clean_email}", max_hits=10, window_sec=3600, now=now):
+                return False, {"error": "Too many verification code requests. Please wait before trying again."}
+
+            latest = conn.execute(
+                "SELECT created_at FROM email_otps WHERE email = ? AND purpose = ? ORDER BY id DESC LIMIT 1",
+                (clean_email, purpose),
+            ).fetchone()
+            if latest and (now - float(latest["created_at"])) < OTP_RESEND_COOLDOWN_SECONDS:
+                wait_sec = int(OTP_RESEND_COOLDOWN_SECONDS - (now - float(latest["created_at"]))) + 1
+                return False, {"error": f"Please wait {wait_sec}s before requesting a new code.", "cooldown_seconds": wait_sec}
+
+            # Invalidate any older unconsumed OTPs for the same email & purpose
+            conn.execute(
+                "UPDATE email_otps SET consumed = 1 WHERE email = ? AND purpose = ? AND consumed = 0",
+                (clean_email, purpose),
+            )
+            otp_code = f"{secrets.randbelow(1_000_000):06d}"
+            otp_salt = secrets.token_hex(16)
+            otp_hash = self._hash_otp(otp_code, otp_salt, clean_email, purpose)
+            conn.execute(
+                """
+                INSERT INTO email_otps(email, purpose, otp_hash, otp_salt, attempts, max_attempts, expires_at, created_at, consumed)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0)
+                """,
+                (clean_email, purpose, otp_hash, otp_salt, OTP_MAX_ATTEMPTS, now + OTP_EXPIRY_SECONDS, now),
+            )
+            self._audit(conn, clean_email, "OTP_ISSUED", f"purpose={purpose} mode={self.email_adapter.mode_name}", now)
+            conn.commit()
+
+        sent, msg = self.email_adapter.send_otp_email(clean_email, otp_code, purpose)
+        return sent, {
+            "message": msg,
+            "expires_in_seconds": OTP_EXPIRY_SECONDS,
+            "cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
+            "delivery_mode": self.email_adapter.mode_name,
+        }
+
+    def verify_otp(
+        self,
+        email: str,
+        otp_code: str,
+        purpose: str = "verify_email",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        clean_email = self._normalize_email(email)
+        clean_otp = (otp_code or "").strip()
+        if not clean_otp.isdigit() or len(clean_otp) != 6:
+            return False, {"error": "Verification code must be 6 digits."}
+        now = now_ts if now_ts is not None else time.time()
+
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM email_otps
+                WHERE email = ? AND purpose = ? AND consumed = 0
+                ORDER BY id DESC LIMIT 1
+                """,
+                (clean_email, purpose),
+            ).fetchone()
+            if not row:
+                return False, {"error": "No active verification code found. Please request a new code."}
+
+            if now > float(row["expires_at"]):
+                conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
+                conn.commit()
+                return False, {"error": "Verification code expired (5-minute limit). Please request a new code."}
+
+            attempts = int(row["attempts"])
+            max_attempts = int(row["max_attempts"])
+            if attempts >= max_attempts:
+                conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
+                conn.commit()
+                return False, {"error": "Maximum verification attempts exceeded. Please request a new code."}
+
+            expected = self._hash_otp(clean_otp, row["otp_salt"], clean_email, purpose)
+            if not hmac.compare_digest(expected, row["otp_hash"]):
+                new_attempts = attempts + 1
+                consumed = 1 if new_attempts >= max_attempts else 0
+                conn.execute(
+                    "UPDATE email_otps SET attempts = ?, consumed = ? WHERE id = ?",
+                    (new_attempts, consumed, row["id"]),
+                )
+                self._audit(conn, clean_email, "OTP_FAILED", f"purpose={purpose} attempt={new_attempts}", now)
+                conn.commit()
+                rem = max(0, max_attempts - new_attempts)
+                if rem == 0:
+                    return False, {"error": "Maximum verification attempts exceeded. Please request a new code."}
+                return False, {"error": f"Invalid verification code. {rem} attempt(s) remaining."}
+
+            conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
+            if purpose == "verify_email":
+                conn.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE email = ?", (now, clean_email))
+            self._audit(conn, clean_email, "OTP_VERIFIED", f"purpose={purpose}", now)
+            conn.commit()
+            return True, {"verified": True, "email": clean_email, "purpose": purpose}
+
+    def login(
+        self,
+        email: str,
+        password: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        clean_email = self._normalize_email(email)
+        now = now_ts if now_ts is not None else time.time()
+
+        with self.db._lock, self.db._connect() as conn:
+            user = conn.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if not user:
+                return False, {"error": "Invalid email or password."}
+
+            if float(user["locked_until"]) > now:
+                rem = int(float(user["locked_until"]) - now) + 1
+                return False, {"error": f"Account temporarily locked due to failed logins. Retry in {rem}s."}
+
+            expected_pw = self._hash_password(password or "", user["password_salt"])
+            if not hmac.compare_digest(expected_pw, user["password_hash"]):
+                fails = int(user["failed_login_attempts"]) + 1
+                locked_until = (now + LOGIN_LOCKOUT_SECONDS) if fails >= LOGIN_MAX_FAILED_ATTEMPTS else 0.0
+                conn.execute(
+                    "UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?",
+                    (fails, locked_until, user["id"]),
+                )
+                self._audit(conn, clean_email, "LOGIN_FAILED", f"attempts={fails}", now)
+                conn.commit()
+                return False, {"error": "Invalid email or password."}
+
+            if int(user["email_verified"]) != 1:
+                return False, {
+                    "error": "Email verification required before sign-in.",
+                    "email_verification_required": True,
+                }
+
+            raw_token = secrets.token_urlsafe(32)
+            tok_hash = self._hash_session_token(raw_token)
+            conn.execute(
+                "UPDATE users SET failed_login_attempts = 0, locked_until = 0, updated_at = ? WHERE id = ?",
+                (now, user["id"]),
+            )
+            conn.execute(
+                "INSERT INTO sessions(session_hash, user_id, expires_at, created_at, revoked) VALUES (?, ?, ?, ?, 0)",
+                (tok_hash, user["id"], now + SESSION_TTL_SECONDS, now),
+            )
+            sub = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (user["id"],)).fetchone()
+            self._audit(conn, clean_email, "LOGIN_SUCCESS", "Session issued", now)
+            conn.commit()
+
+            return True, {
+                "session_token": raw_token,
+                "expires_in": SESSION_TTL_SECONDS,
+                "user": {
+                    "email": clean_email,
+                    "display_name": user["display_name"],
+                    "email_verified": True,
+                },
+                "subscription": {
+                    "plan_id": sub["plan_id"] if sub else "free_standard",
+                    "tier": sub["tier"] if sub else "FREE",
+                    "status": sub["status"] if sub else "ACTIVE",
+                },
+            }
+
+    def logout(self, session_token: str) -> bool:
+        if not session_token:
+            return False
+        tok_hash = self._hash_session_token(session_token)
+        with self.db._lock, self.db._connect() as conn:
+            cur = conn.execute("UPDATE sessions SET revoked = 1 WHERE session_hash = ?", (tok_hash,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def get_profile(self, session_token: str, now_ts: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        if not session_token:
+            return None
+        now = now_ts if now_ts is not None else time.time()
+        tok_hash = self._hash_session_token(session_token)
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT u.id, u.email, u.display_name, u.email_verified, s.expires_at,
+                       sub.plan_id, sub.tier, sub.status
+                FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                LEFT JOIN subscriptions sub ON sub.user_id = u.id
+                WHERE s.session_hash = ? AND s.revoked = 0 AND s.expires_at > ?
+                """,
+                (tok_hash, now),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "email": row["email"],
+                "display_name": row["display_name"],
+                "email_verified": bool(row["email_verified"]),
+                "plan_id": row["plan_id"] or "free_standard",
+                "tier": row["tier"] or "FREE",
+                "subscription_status": row["status"] or "ACTIVE",
+            }
+
+    def request_password_reset(self, email: str, now_ts: Optional[float] = None) -> Tuple[bool, Dict[str, Any]]:
+        return self.send_otp(email, purpose="password_reset", now_ts=now_ts)
+
+    def confirm_password_reset(
+        self,
+        email: str,
+        otp_code: str,
+        new_password: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        if not new_password or len(new_password) < 8:
+            return False, {"error": "New password must be at least 8 characters."}
+        ok, res = self.verify_otp(email, otp_code, purpose="password_reset", now_ts=now_ts)
+        if not ok:
+            return False, res
+
+        clean_email = self._normalize_email(email)
+        now = now_ts if now_ts is not None else time.time()
+        new_salt = secrets.token_hex(16)
+        new_hash = self._hash_password(new_password, new_salt)
+        with self.db._lock, self.db._connect() as conn:
+            user = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if not user:
+                return False, {"error": "Account not found."}
+            conn.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, password_salt = ?, failed_login_attempts = 0, locked_until = 0,
+                    recovery_version = recovery_version + 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_hash, new_salt, now, user["id"]),
+            )
+            conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (user["id"],))
+            self._audit(conn, clean_email, "PASSWORD_RESET", "Password updated and old sessions revoked", now)
+            conn.commit()
+        return True, {"reset": True, "message": "Password updated. Please sign in with your new password."}
+
+    def verify_server_entitlement(
+        self,
+        session_token: str,
+        license_token: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Server-side entitlement verification (never trusts client-side boolean flags)."""
+        profile = self.get_profile(session_token, now_ts=now_ts)
+        if not profile:
+            return False, {"error": "Valid authenticated session required."}
+
+        if license_token:
+            try:
+                from bi_antivirus.core.licensing import LicenseManager
+                valid, edition, msg = LicenseManager.validate_token(license_token)
+                if not valid or edition.value != "PREMIUM":
+                    return False, {"error": msg, "tier": profile["tier"]}
+                tok_digest = hashlib.sha256(license_token.strip().encode("utf-8")).hexdigest()
+                now = now_ts if now_ts is not None else time.time()
+                with self.db._lock, self.db._connect() as conn:
+                    user = conn.execute("SELECT id FROM users WHERE email = ?", (profile["email"],)).fetchone()
+                    if user:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO subscriptions(user_id, plan_id, tier, status, license_token_hash, activated_at, expires_at)
+                            VALUES (?, 'premium_licensed', 'PREMIUM', 'ACTIVE', ?, ?, 0)
+                            """,
+                            (user["id"], tok_digest, now),
+                        )
+                        self._audit(conn, profile["email"], "ENTITLEMENT_VERIFIED", "Signed BI-LIC-V2 verified", now)
+                        conn.commit()
+                return True, {"tier": "PREMIUM", "plan_id": "premium_licensed", "status": "ACTIVE", "message": msg}
+            except Exception as exc:
+                return False, {"error": f"Entitlement verification failed: {exc}"}
+
+        return True, {
+            "tier": profile["tier"],
+            "plan_id": profile["plan_id"],
+            "status": profile["subscription_status"],
+            "pricing_configured": False,
+        }

@@ -4,7 +4,7 @@
 #define MyAppName "BI Antivirus Enterprise"
 #define MyAppVersion "2.7.5"
 #define MyAppPublisher "Black Intel Cyber Defense Platform"
-#define MyAppURL "https://github.com/jitendersainik2006-ops/BI-Antivirus"
+#define MyAppURL "https://github.com/blackintelpvtltd-spec/BI-Antivirus"
 #define SourceDir "D:\BI-Antivirus"
 #define RuntimeDir "D:\BI-Antivirus\build\standalone_setup_runtime_final"
 

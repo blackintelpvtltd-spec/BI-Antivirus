@@ -40,7 +40,7 @@ class ThreatIntelSyncManager(
 
     companion object {
         const val DEFAULT_FEED_URL =
-            "https://raw.githubusercontent.com/jitendersainik2006-ops/BI-Antivirus/main/threat_intel/mobile_signed_feed.json"
+            "https://raw.githubusercontent.com/blackintelpvtltd-spec/BI-Antivirus/main/threat_intel/mobile_signed_feed.json"
         // Controlled X.509 SPKI ECDSA P-256 public key (Base64) matching threat_intel/mobile_signed_feed.json
         const val DEFAULT_PINNED_ECDSA_PUBKEY_B64 =
             "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERhYJ/eUM++pJk4c6pbZbH7s2lpQgv6WeHj5Autcsfp4UlucO4Udb/48U+t78BGFBhUCbJQ7S9scxgCMLqU8CRg=="

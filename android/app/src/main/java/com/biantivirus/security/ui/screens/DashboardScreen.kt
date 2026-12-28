@@ -22,6 +22,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.biantivirus.security.R
+import com.biantivirus.security.core.AccountUiState
 import com.biantivirus.security.core.LicenseStatusSummary
 import com.biantivirus.security.core.SecurityScoreReport
 import com.biantivirus.security.ui.theme.*
@@ -44,7 +45,11 @@ fun DashboardScreen(
     onRocketBoostClick: () -> Unit = {},
     onPerformanceCenterClick: () -> Unit = {},
     onQrScannerClick: () -> Unit = {},
-    onWifiSecurityClick: () -> Unit = {}
+    onWifiSecurityClick: () -> Unit = {},
+    accountState: AccountUiState? = null,
+    lastScanSummary: String = "No scan completed yet",
+    intelStatusLabel: String = "Offline + Signed Sync",
+    onAccountClick: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     var showBreakdownDialog by remember { mutableStateOf(false) }
@@ -225,7 +230,7 @@ fun DashboardScreen(
                     ) {
                         Column {
                             Text("Signatures", color = TextSecondary, fontSize = 11.sp)
-                            Text("OFFLINE + SIGNED SYNC", color = TextPrimary, fontSize = 12.sp)
+                            Text(intelStatusLabel, color = TextPrimary, fontSize = 12.sp)
                         }
                         Column {
                             Text("App Shield", color = TextSecondary, fontSize = 11.sp)
@@ -235,6 +240,36 @@ fun DashboardScreen(
                             Text("Storage Mode", color = TextSecondary, fontSize = 11.sp)
                             Text("Standard Safe Mode", color = GoldAccent, fontSize = 12.sp)
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = BorderSubtle)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onAccountClick() },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (accountState?.isSignedIn == true) {
+                                    "Account: ${accountState.email ?: "Signed In"}"
+                                } else {
+                                    "Account: Guest (Tap to Sign In / Register Free)"
+                                },
+                                color = TextPrimary,
+                                fontSize = 12.sp
+                            )
+                            Text(
+                                text = "Plan: ${accountState?.activePlanName ?: "BI Antivirus Free Plan"} • Last Scan: $lastScanSummary",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Icon(Icons.Default.AccountCircle, contentDescription = "Account", tint = GoldAccent, modifier = Modifier.size(22.dp))
                     }
                 }
             }

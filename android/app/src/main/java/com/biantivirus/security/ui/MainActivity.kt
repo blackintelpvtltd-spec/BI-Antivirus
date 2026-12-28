@@ -63,7 +63,8 @@ enum class CurrentScreen {
     ROCKET_BOOST,
     PERFORMANCE_CENTER,
     QR_SCANNER,
-    WIFI_SECURITY
+    WIFI_SECURITY,
+    AUTH
 }
 
 class MainActivity : FragmentActivity() {
@@ -78,6 +79,8 @@ class MainActivity : FragmentActivity() {
         com.biantivirus.security.core.ThreatIntelSyncManager(this, app.signatureDatabase)
     }
     private val appLockManager by lazy { com.biantivirus.security.core.AppLockManager(this) }
+    private val accountManager by lazy { com.biantivirus.security.core.AccountManager(this) }
+    private var accountUiState by mutableStateOf<com.biantivirus.security.core.AccountUiState?>(null)
     private val packageInstallMonitor by lazy {
         com.biantivirus.security.core.PackageInstallMonitor(
             context = this,
@@ -363,6 +366,7 @@ class MainActivity : FragmentActivity() {
         intelLastStatus = threatIntelSync.getLastSyncStatus()
         appLockEnabled = appLockManager.isLockEnabled()
         isAppUnlocked = !appLockEnabled
+        accountUiState = accountManager.getUiState(licenseSummary)
         trustedAppsCount = app.trustedAppsStore.getTrustedPackages().size
         refreshPermissions()
 
@@ -449,7 +453,21 @@ class MainActivity : FragmentActivity() {
                         onRocketBoostClick = { navigateTo(CurrentScreen.ROCKET_BOOST) },
                         onPerformanceCenterClick = { navigateTo(CurrentScreen.PERFORMANCE_CENTER) },
                         onQrScannerClick = { navigateTo(CurrentScreen.QR_SCANNER) },
-                        onWifiSecurityClick = { navigateTo(CurrentScreen.WIFI_SECURITY) }
+                        onWifiSecurityClick = { navigateTo(CurrentScreen.WIFI_SECURITY) },
+                        accountState = accountUiState,
+                        lastScanSummary = if (appScanResults.isEmpty()) "No app scan yet" else "${appScanResults.size} apps (${appScanResults.count { it.verdict != com.biantivirus.security.model.ScanVerdict.CLEAN }} flagged)",
+                        intelStatusLabel = intelVersion.ifBlank { "Offline + Signed Sync" },
+                        onAccountClick = {
+                            accountUiState = accountManager.getUiState(licenseSummary)
+                            navigateTo(CurrentScreen.AUTH)
+                        }
+                    )
+
+                    CurrentScreen.AUTH -> com.biantivirus.security.ui.screens.AuthScreen(
+                        accountManager = accountManager,
+                        accountState = accountUiState ?: accountManager.getUiState(licenseSummary),
+                        onStateChanged = { accountUiState = accountManager.getUiState(licenseSummary) },
+                        onBackClick = { navigateBack() }
                     )
 
                     CurrentScreen.SCANNER -> ScannerScreen(

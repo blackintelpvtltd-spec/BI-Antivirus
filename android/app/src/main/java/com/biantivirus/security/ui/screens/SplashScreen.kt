@@ -154,7 +154,18 @@ fun SplashScreen(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(56.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = "THE BLACK INTELLIGENCE",
+                color = GoldAccent,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 2.2.sp,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(44.dp))
 
             Text(
                 text = "Tap anywhere to continue",

@@ -26,6 +26,7 @@ from socketserver import ThreadingMixIn
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from bi_antivirus.backend.account_service import AccountDatabase, AccountService
 from bi_antivirus.backend.security import (
     AdminAuth2FAManager,
     Ed25519PackageSigner,
@@ -341,6 +342,7 @@ class CentralUpdateBackend:
         self.signer = Ed25519PackageSigner(store=self.store, key_file=self.backend_dir / "signing_key.enc.json")
         self.auth = AdminAuth2FAManager(store=self.store, auth_state_path=self.backend_dir / "admins.enc.json")
         self.db = CentralUpdateDatabase(db_path=self.backend_dir / "central_updates.db", store=self.store)
+        self.accounts = AccountService(db=AccountDatabase(db_path=self.backend_dir / "accounts.db"))
 
     def get_public_keys_pem(self) -> List[str]:
         return self.signer.get_trusted_public_keys_pem()
@@ -669,6 +671,17 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/admin/audit":
                         res = backend_ref.get_audit_log(self._bearer_token())
                         self._send_json(200, res)
+                    elif path == "/api/v1/account/profile":
+                        prof = backend_ref.accounts.get_profile(self._bearer_token())
+                        if not prof:
+                            self._send_json(401, {"error": "Authentication required."})
+                        else:
+                            self._send_json(200, prof)
+                    elif path == "/api/v1/subscriptions/plans":
+                        self._send_json(200, {"plans": backend_ref.accounts.get_plan_catalog()})
+                    elif path == "/api/v1/subscriptions/status":
+                        ok, res = backend_ref.accounts.verify_server_entitlement(self._bearer_token())
+                        self._send_json(200 if ok else 401, res)
                     else:
                         self._send_json(404, {"error": "Not found"})
                 except PermissionError as e:
@@ -715,6 +728,51 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/admin/logout":
                         revoked = backend_ref.auth.revoke_session(self._bearer_token())
                         self._send_json(200, {"revoked": revoked})
+                    elif path == "/api/v1/auth/register":
+                        ok, res = backend_ref.accounts.register(
+                            email=data.get("email", ""),
+                            password=data.get("password", ""),
+                            display_name=data.get("display_name", ""),
+                        )
+                        self._send_json(201 if ok else 400, res)
+                    elif path == "/api/v1/auth/otp/send":
+                        ok, res = backend_ref.accounts.send_otp(
+                            email=data.get("email", ""),
+                            purpose=data.get("purpose", "verify_email"),
+                        )
+                        self._send_json(200 if ok else 429, res)
+                    elif path == "/api/v1/auth/otp/verify":
+                        ok, res = backend_ref.accounts.verify_otp(
+                            email=data.get("email", ""),
+                            otp_code=data.get("otp_code", ""),
+                            purpose=data.get("purpose", "verify_email"),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/auth/login":
+                        ok, res = backend_ref.accounts.login(
+                            email=data.get("email", ""),
+                            password=data.get("password", ""),
+                        )
+                        self._send_json(200 if ok else 401, res)
+                    elif path == "/api/v1/auth/logout":
+                        revoked = backend_ref.accounts.logout(self._bearer_token())
+                        self._send_json(200, {"revoked": revoked})
+                    elif path == "/api/v1/auth/password-reset/request":
+                        ok, res = backend_ref.accounts.request_password_reset(email=data.get("email", ""))
+                        self._send_json(200 if ok else 429, res)
+                    elif path == "/api/v1/auth/password-reset/confirm":
+                        ok, res = backend_ref.accounts.confirm_password_reset(
+                            email=data.get("email", ""),
+                            otp_code=data.get("otp_code", ""),
+                            new_password=data.get("new_password", ""),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/subscriptions/verify":
+                        ok, res = backend_ref.accounts.verify_server_entitlement(
+                            session_token=self._bearer_token(),
+                            license_token=data.get("license_token"),
+                        )
+                        self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/admin/publish":
                         res = backend_ref.publish_update(
                             session_token=self._bearer_token(),
