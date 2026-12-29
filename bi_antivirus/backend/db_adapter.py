@@ -64,7 +64,7 @@ def translate_sql_for_postgres(sql: str) -> Tuple[str, bool]:
     s = s.replace("?", "%s")
 
     needs_returning = False
-    if re.match(r"^\s*INSERT\s+INTO\s+(users|email_otps)\b", s, re.IGNORECASE) and "RETURNING" not in s.upper():
+    if re.match(r"^\s*INSERT\s+INTO\s+(users|email_otps|email_delivery_logs|central_security_logs)\b", s, re.IGNORECASE) and "RETURNING" not in s.upper():
         s = s.rstrip(";") + " RETURNING id"
         needs_returning = True
 
@@ -148,6 +148,8 @@ def export_sqlite_to_json_backup(sqlite_path: Path, backup_path: Path) -> Path:
         "subscription_events",
         "admin_plan_configs",
         "daily_feature_usage",
+        "email_delivery_logs",
+        "central_security_logs",
         "account_audit_log",
         "rate_limits",
     ]
@@ -177,7 +179,7 @@ def migrate_sqlite_to_postgres(sqlite_path: Path, database_url: str) -> Dict[str
     counts: Dict[str, int] = {}
     try:
         existing = {r[0] for r in sqlite_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        for tbl in ("users", "subscriptions", "payments", "webhook_events", "subscription_events", "admin_plan_configs", "daily_feature_usage", "account_audit_log"):
+        for tbl in ("users", "subscriptions", "payments", "webhook_events", "subscription_events", "admin_plan_configs", "daily_feature_usage", "email_delivery_logs", "central_security_logs", "account_audit_log"):
             if tbl not in existing:
                 counts[tbl] = 0
                 continue

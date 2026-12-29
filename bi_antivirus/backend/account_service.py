@@ -55,6 +55,7 @@ class ResendEmailAdapter(EmailProviderAdapter):
     def __init__(self, api_key: Optional[str] = None, from_email: Optional[str] = None):
         self.api_key = (api_key or os.environ.get("BI_RESEND_API_KEY", "")).strip()
         self.from_email = (from_email or os.environ.get("BI_EMAIL_FROM", "")).strip()
+        self.last_provider_id: str = ""
 
     def is_valid_sender(self) -> bool:
         return bool(EMAIL_RE.match(self.from_email) or SENDER_WITH_NAME_RE.match(self.from_email))
@@ -116,6 +117,12 @@ class ResendEmailAdapter(EmailProviderAdapter):
         for attempt in range(2):
             try:
                 with urllib.request.urlopen(req, timeout=10) as resp:
+                    raw_ok = resp.read().decode("utf-8", errors="ignore")
+                    try:
+                        parsed_ok = json.loads(raw_ok) if raw_ok.strip().startswith("{") else {}
+                        self.last_provider_id = str(parsed_ok.get("id", "")).strip()
+                    except Exception:
+                        self.last_provider_id = ""
                     if 200 <= resp.status < 300:
                         return True, "Verification code sent via Resend."
                     if resp.status < 500:
@@ -239,7 +246,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 5
 
     def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
@@ -399,6 +406,33 @@ class AccountDatabase:
                         used_count INTEGER NOT NULL DEFAULT 0,
                         updated_at REAL NOT NULL,
                         PRIMARY KEY (user_id, usage_date_utc)
+                    );
+                    """
+                )
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (4,))
+            if current < 5:
+                # Non-destructive v4 -> v5 migration: email delivery metadata & centralized append-only security logs
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS email_delivery_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT NOT NULL,
+                        purpose TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        provider_id TEXT NOT NULL DEFAULT '',
+                        error_reason TEXT NOT NULL DEFAULT '',
+                        correlation_id TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS central_security_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        event_type TEXT NOT NULL,
+                        severity TEXT NOT NULL DEFAULT 'INFO',
+                        user_email TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT 'backend',
+                        details TEXT NOT NULL DEFAULT '',
+                        correlation_id TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL
                     );
                     """
                 )
@@ -669,6 +703,38 @@ class AccountService:
 
         self._log_event("otp_delivery_attempted", corr_id, challenge_id=challenge_id, mode=self.email_adapter.mode_name)
         sent, msg = self.email_adapter.send_otp_email(clean_email, otp_code, purpose)
+        provider_id = getattr(self.email_adapter, "last_provider_id", "")
+        with self.db._lock, self.db._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO email_delivery_logs(email, purpose, status, provider_id, error_reason, correlation_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_email,
+                    purpose,
+                    "ACCEPTED" if sent else "REJECTED",
+                    provider_id if sent else "",
+                    "" if sent else msg[:200],
+                    corr_id,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO central_security_logs(event_type, severity, user_email, source, details, correlation_id, created_at)
+                VALUES (?, ?, ?, 'otp', ?, ?, ?)
+                """,
+                (
+                    "OTP_DISPATCH_ACCEPTED" if sent else "OTP_DISPATCH_REJECTED",
+                    "INFO" if sent else "WARN",
+                    clean_email,
+                    f"purpose={purpose} mode={self.email_adapter.mode_name}",
+                    corr_id,
+                    now,
+                ),
+            )
+            conn.commit()
         if sent:
             self._log_event("otp_provider_accepted", corr_id, challenge_id=challenge_id, mode=self.email_adapter.mode_name)
         else:
@@ -1164,6 +1230,10 @@ class AccountService:
                 (u["id"], day_str, new_used, now),
             )
             self._audit(conn, profile["email"], "FREE_USAGE_CONSUMED", f"feature={feature_id} used={new_used}/{limit} date={day_str}", now)
+            conn.execute(
+                "INSERT INTO central_security_logs(event_type, severity, user_email, source, details, correlation_id, created_at) VALUES (?, 'INFO', ?, 'quota', ?, '', ?)",
+                ("FEATURE_USAGE", profile["email"], f"feature={feature_id} used={new_used}/{limit}", now),
+            )
             conn.commit()
             return True, {
                 "allowed": True,
@@ -1177,3 +1247,127 @@ class AccountService:
                 "usage_date_utc": day_str,
                 "reset_in_seconds": reset_secs,
             }
+
+    def record_central_log(
+        self,
+        event_type: str,
+        severity: str = "INFO",
+        user_email: str = "",
+        source: str = "backend",
+        details: str = "",
+        correlation_id: str = "",
+        now_ts: Optional[float] = None,
+    ) -> None:
+        now = now_ts if now_ts is not None else time.time()
+        sev = (severity or "INFO").strip().upper()
+        if sev not in ("INFO", "WARN", "ERROR", "CRITICAL"):
+            sev = "INFO"
+        with self.db._lock, self.db._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO central_security_logs(event_type, severity, user_email, source, details, correlation_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (event_type[:64], sev, self._normalize_email(user_email), source[:32], details[:300], correlation_id[:32], now),
+            )
+            conn.commit()
+
+    def get_user_dashboard_data(self, session_token: str, now_ts: Optional[float] = None) -> Tuple[bool, Dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        profile = self.get_profile(session_token, now_ts=now)
+        if not profile:
+            return False, {"error": "Authentication required."}
+        _, usage = self.get_usage_status(session_token, now_ts=now)
+        with self.db._lock, self.db._connect() as conn:
+            logs = conn.execute(
+                """
+                SELECT id, event_type, severity, source, details, created_at
+                FROM central_security_logs WHERE user_email = ?
+                ORDER BY id DESC LIMIT 25
+                """,
+                (profile["email"],),
+            ).fetchall()
+            emails = conn.execute(
+                """
+                SELECT id, purpose, status, provider_id, error_reason, created_at
+                FROM email_delivery_logs WHERE email = ?
+                ORDER BY id DESC LIMIT 15
+                """,
+                (profile["email"],),
+            ).fetchall()
+        return True, {
+            "profile": profile,
+            "usage": usage,
+            "protection_status": {
+                "core_antivirus": "UNLIMITED_FREE",
+                "threat_intel": "SIGNED_ED25519_ECDSA",
+                "payments_enabled": False,
+            },
+            "recent_events": [dict(r) for r in logs],
+            "email_deliveries": [dict(r) for r in emails],
+        }
+
+    def query_central_logs(
+        self,
+        event_type: Optional[str] = None,
+        severity: Optional[str] = None,
+        user_email: Optional[str] = None,
+        date_from: Optional[float] = None,
+        date_to: Optional[float] = None,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type.strip())
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity.strip().upper())
+        if user_email:
+            clauses.append("user_email = ?")
+            params.append(self._normalize_email(user_email))
+        if date_from is not None:
+            clauses.append("created_at >= ?")
+            params.append(float(date_from))
+        if date_to is not None:
+            clauses.append("created_at <= ?")
+            params.append(float(date_to))
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(500, int(limit))))
+        with self.db._lock, self.db._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, event_type, severity, user_email, source, details, correlation_id, created_at FROM central_security_logs {where_sql} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def query_email_delivery_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self.db._lock, self.db._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, email, purpose, status, provider_id, error_reason, correlation_id, created_at FROM email_delivery_logs ORDER BY id DESC LIMIT ?",
+                (max(1, min(500, int(limit))),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_admin_overview(self) -> Dict[str, Any]:
+        with self.db._lock, self.db._connect() as conn:
+            total_users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+            verified_users = conn.execute("SELECT COUNT(*) AS c FROM users WHERE email_verified = 1").fetchone()["c"]
+            premium_subs = conn.execute("SELECT COUNT(*) AS c FROM subscriptions WHERE tier = 'PREMIUM' AND status = 'ACTIVE'").fetchone()["c"]
+            total_payments = conn.execute("SELECT COUNT(*) AS c FROM payments").fetchone()["c"]
+            otp_accepted = conn.execute("SELECT COUNT(*) AS c FROM email_delivery_logs WHERE status = 'ACCEPTED'").fetchone()["c"]
+            otp_rejected = conn.execute("SELECT COUNT(*) AS c FROM email_delivery_logs WHERE status = 'REJECTED'").fetchone()["c"]
+            error_events = conn.execute("SELECT COUNT(*) AS c FROM central_security_logs WHERE severity IN ('ERROR','CRITICAL')").fetchone()["c"]
+        return {
+            "total_users": int(total_users),
+            "verified_users": int(verified_users),
+            "active_premium_subscriptions": int(premium_subs),
+            "total_payments": int(total_payments),
+            "email_otp_accepted": int(otp_accepted),
+            "email_otp_rejected": int(otp_rejected),
+            "error_events": int(error_events),
+            "db_engine": self.db.engine_name,
+            "schema_version": self.db.SCHEMA_VERSION,
+            "email_mode": self.email_adapter.mode_name,
+        }

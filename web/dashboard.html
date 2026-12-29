@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BI Antivirus — Enterprise Command Center</title>
+  <link rel="stylesheet" href="/dashboard.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Command Center Navigation">
+      <div class="sb-brand">
+        <span class="sb-badge">BI</span>
+        <div>
+          <strong>BI ANTIVIRUS</strong>
+          <small>Command Center</small>
+        </div>
+      </div>
+      <nav class="sb-nav">
+        <button type="button" class="nav-item active" data-view="user-view">User Security</button>
+        <button type="button" class="nav-item" data-view="admin-view">Admin Operations</button>
+        <button type="button" class="nav-item" data-view="logs-view">Centralized Logs</button>
+        <button type="button" class="nav-item" data-view="sms-view">SMS &amp; Email Status</button>
+        <a href="/" class="nav-link">Public Website</a>
+      </nav>
+      <div class="sb-footer">
+        <span id="svc-pill" class="pill">Checking service...</span>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div>
+          <h1>Cybersecurity Command Center</h1>
+          <p id="topbar-sub" class="muted">Real-time backend telemetry — zero fabricated metrics</p>
+        </div>
+        <div class="mode-badges">
+          <span id="db-badge" class="pill">DB: ...</span>
+          <span id="email-badge" class="pill">Email: ...</span>
+        </div>
+      </header>
+
+      <!-- USER VIEW -->
+      <section id="user-view" class="view active">
+        <div class="grid-cards">
+          <div class="glass-card">
+            <h3>Protection Status</h3>
+            <p id="u-protection" class="metric">Sign In Required</p>
+            <p class="muted small">Core Antivirus: Unlimited on Free Plan</p>
+          </div>
+          <div class="glass-card">
+            <h3>Subscription Tier</h3>
+            <p id="u-tier" class="metric">—</p>
+            <p id="u-quota" class="muted small">Daily Advanced Quota: —</p>
+          </div>
+          <div class="glass-card">
+            <h3>Account Identity</h3>
+            <p id="u-email" class="metric small-metric">Guest</p>
+            <button type="button" id="u-logout-btn" class="btn-outline hidden">Sign Out</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="glass-card" id="u-auth-card">
+            <h3>User Sign In</h3>
+            <form id="u-login-form" class="form-col">
+              <label>Email <input type="email" id="u-login-email" required /></label>
+              <label>Password <input type="password" id="u-login-pass" required /></label>
+              <button type="submit" class="btn-gold">Sign In to User Dashboard</button>
+              <p id="u-login-msg" class="muted small"></p>
+            </form>
+          </div>
+          <div class="glass-card">
+            <h3>User Activity &amp; Email Delivery Metadata</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Event</th><th>Severity</th><th>Details</th></tr></thead>
+                <tbody id="u-events-body"><tr><td colspan="3" class="muted">Sign in to view your isolated account events.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ADMIN VIEW -->
+      <section id="admin-view" class="view">
+        <div class="glass-card" id="admin-auth-box">
+          <h3>2FA Admin Authorization Required</h3>
+          <p class="muted small">Admin metrics, fleet devices, and centralized logs require password + TOTP 2FA verification.</p>
+          <form id="a-login-form" class="form-row">
+            <input type="text" id="a-user" placeholder="Admin username" required />
+            <input type="password" id="a-pass" placeholder="Admin password" required />
+            <input type="text" id="a-totp" placeholder="6-digit TOTP (step 2)" maxlength="6" />
+            <button type="submit" class="btn-gold">Authenticate Admin</button>
+          </form>
+          <p id="a-auth-msg" class="muted small"></p>
+        </div>
+
+        <div id="admin-data-box" class="hidden">
+          <div class="grid-cards">
+            <div class="glass-card"><h3>Total Users</h3><p id="a-users" class="metric">0</p></div>
+            <div class="glass-card"><h3>Verified Users</h3><p id="a-verified" class="metric">0</p></div>
+            <div class="glass-card"><h3>OTP Accepted / Rejected</h3><p id="a-otp" class="metric">0 / 0</p></div>
+            <div class="glass-card"><h3>Error / Critical Logs</h3><p id="a-errors" class="metric">0</p></div>
+          </div>
+          <div class="glass-card">
+            <h3>Telemetry Chart (Real Backend Counts)</h3>
+            <svg id="admin-chart" viewBox="0 0 600 120" class="chart-svg" aria-label="Backend Telemetry Chart"></svg>
+          </div>
+          <div class="glass-card">
+            <h3>Registered Accounts</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Email</th><th>Verified</th><th>Status</th><th>Plan</th></tr></thead>
+                <tbody id="a-users-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CENTRALIZED LOGS VIEW -->
+      <section id="logs-view" class="view">
+        <div class="glass-card">
+          <h3>Centralized Security &amp; Audit Logs (Admin 2FA Required)</h3>
+          <div class="filter-row">
+            <select id="f-severity"><option value="">All Severities</option><option>INFO</option><option>WARN</option><option>ERROR</option><option>CRITICAL</option></select>
+            <input type="text" id="f-event" placeholder="Event type" />
+            <input type="text" id="f-user" placeholder="User email" />
+            <button type="button" id="f-apply" class="btn-gold">Filter Logs</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Time (UTC)</th><th>Event</th><th>Severity</th><th>User</th><th>Details</th></tr></thead>
+              <tbody id="logs-body"><tr><td colspan="5" class="muted">Authenticate as Admin to query centralized logs.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- SMS & EMAIL VIEW -->
+      <section id="sms-view" class="view">
+        <div class="grid-2">
+          <div class="glass-card">
+            <h3>Resend Email Status</h3>
+            <p id="email-status-detail" class="muted">Loading...</p>
+          </div>
+          <div class="glass-card">
+            <h3>Indian SMS OTP Providers (Disabled Pending Approval)</h3>
+            <div id="sms-providers-list" class="muted small">Authenticate as Admin to inspect provider readiness.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/dashboard.js"></script>
+</body>
+</html>

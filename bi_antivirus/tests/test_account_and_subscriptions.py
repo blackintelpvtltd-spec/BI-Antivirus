@@ -422,15 +422,15 @@ class AccountAndSubscriptionTests(unittest.TestCase):
             conn.close()
 
         migrated_db = AccountDatabase(v2_db_path)
-        self.assertEqual(4, migrated_db.SCHEMA_VERSION)
+        self.assertEqual(5, migrated_db.SCHEMA_VERSION)
         with migrated_db._connect() as mconn:
             ver = mconn.execute("SELECT MAX(version) FROM schema_meta").fetchone()[0]
-            self.assertEqual(4, ver)
+            self.assertEqual(5, ver)
             u = mconn.execute("SELECT email, account_status FROM users WHERE email = 'legacy@example.com'").fetchone()
             self.assertIsNotNone(u)
             self.assertEqual("ACTIVE", u["account_status"])
             tables = {r[0] for r in mconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            for expected in ("payments", "webhook_events", "subscription_events", "admin_plan_configs", "daily_feature_usage"):
+            for expected in ("payments", "webhook_events", "subscription_events", "admin_plan_configs", "daily_feature_usage", "email_delivery_logs", "central_security_logs"):
                 self.assertIn(expected, tables)
 
     def test_subscription_6_states_razorpay_checkout_webhooks_and_cancel(self):
@@ -758,10 +758,10 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         srv.backend.accounts.email_adapter = self.mock_email
         port = srv.start()
         try:
-            # 1. Health reports schema_version=4, schema_ready=True, storage_persistence
+            # 1. Health reports schema_version=5, schema_ready=True, storage_persistence
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/health", timeout=5) as r:
                 h = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(4, h["schema_version"])
+            self.assertEqual(5, h["schema_version"])
             self.assertTrue(h["schema_ready"])
             self.assertEqual("ephemeral_testing", h["storage_persistence"])
 
@@ -1037,6 +1037,73 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         rc = migrate_main(["--sqlite", str(self.tmp_path / "web_srv" / "accounts.db"), "--backup", str(self.tmp_path / "neon_bak.json"), "--dry-run"])
         self.assertEqual(0, rc)
         self.assertTrue((self.tmp_path / "neon_bak.json").exists())
+
+    def test_centralized_logging_user_isolation_admin_2fa_and_sms_adapter(self):
+        import json
+        import urllib.error
+        import urllib.request
+        from bi_antivirus.backend.production_server import create_production_server
+        from bi_antivirus.backend.security import compute_totp
+        from bi_antivirus.backend.sms_otp_adapter import Msg91SmsAdapter, TwoFactorSmsAdapter
+
+        # 1. SMS OTP adapters stay disabled by default and validate +91 numbers
+        msg91 = Msg91SmsAdapter(auth_key="k", template_id="tpl")
+        ok_s, err_s = msg91.send_sms_otp("+919876543210", "123456")
+        self.assertFalse(ok_s)
+        self.assertIn("disabled", err_s.lower())
+        self.assertTrue(Msg91SmsAdapter.is_valid_indian_phone("+919876543210"))
+        self.assertFalse(TwoFactorSmsAdapter.is_valid_indian_phone("+14155551234"))
+
+        # 2. Dashboard routes + User isolation + Admin 2FA gating
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "cmd_srv")
+        srv.backend.accounts.email_adapter = self.mock_email
+        admin_info = srv.backend.auth.create_admin("cmdadmin", "AdminStrongPass99!", role="SUPER_ADMIN")
+        _, ch = srv.backend.auth.begin_login("cmdadmin", "AdminStrongPass99!")
+        _, a_sess = srv.backend.auth.complete_2fa(ch["challenge_token"], totp_code=compute_totp(admin_info["totp_secret"]))
+        admin_tok = a_sess["session_token"]
+
+        port = srv.start()
+        try:
+            for p in ("/dashboard", "/dashboard.css", "/dashboard.js"):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{p}", timeout=5) as r:
+                    self.assertEqual(200, r.status)
+
+            srv.backend.accounts.register("u1@example.com", "StrongPass123!", "U1")
+            otp1 = self.mock_email.sent_messages[-1]["otp_code"]
+            _, v1 = srv.backend.accounts.verify_otp("u1@example.com", otp1, purpose="verify_email")
+            u1_tok = v1["session_token"]
+
+            # User dashboard succeeds for user, but admin routes return 403 for normal user
+            req_ud = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/user/dashboard", headers={"Authorization": f"Bearer {u1_tok}"})
+            with urllib.request.urlopen(req_ud, timeout=5) as r:
+                ud = json.loads(r.read().decode("utf-8"))
+            self.assertEqual("u1@example.com", ud["profile"]["email"])
+            self.assertTrue(len(ud["email_deliveries"]) >= 1)
+
+            req_adm_fail = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/admin/overview", headers={"Authorization": f"Bearer {u1_tok}"})
+            with self.assertRaises(urllib.error.HTTPError) as err_403:
+                urllib.request.urlopen(req_adm_fail, timeout=5)
+            self.assertEqual(403, err_403.exception.code)
+
+            # Admin 2FA routes return real counts, logs, email metadata (no OTP!), and SMS catalog
+            req_ov = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/admin/overview", headers={"Authorization": f"Bearer {admin_tok}"})
+            with urllib.request.urlopen(req_ov, timeout=5) as r:
+                ov = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(1, ov["total_users"])
+            self.assertEqual(5, ov["schema_version"])
+
+            req_el = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/admin/email-logs", headers={"Authorization": f"Bearer {admin_tok}"})
+            with urllib.request.urlopen(req_el, timeout=5) as r:
+                el_raw = r.read().decode("utf-8")
+            self.assertNotIn(otp1, el_raw)
+
+            req_sms = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/admin/sms-providers", headers={"Authorization": f"Bearer {admin_tok}"})
+            with urllib.request.urlopen(req_sms, timeout=5) as r:
+                sms_data = json.loads(r.read().decode("utf-8"))
+            self.assertFalse(sms_data["live_enabled"])
+            self.assertEqual(3, len(sms_data["providers"]))
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

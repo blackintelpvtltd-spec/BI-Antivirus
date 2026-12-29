@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from bi_antivirus.backend.account_service import AccountDatabase, AccountService
+from bi_antivirus.backend.sms_otp_adapter import get_sms_provider_catalog
 from bi_antivirus.backend.subscription_payment_service import SubscriptionPaymentService
 from bi_antivirus.backend.security import (
     AdminAuth2FAManager,
@@ -715,6 +716,15 @@ class CentralUpdateHTTPSServer:
                     if path in ("/app.js", "/web/app.js"):
                         self._send_static(web_dir / "app.js", "application/javascript; charset=utf-8")
                         return
+                    if path in ("/dashboard", "/dashboard.html"):
+                        self._send_static(web_dir / "dashboard.html", "text/html; charset=utf-8")
+                        return
+                    if path == "/dashboard.css":
+                        self._send_static(web_dir / "dashboard.css", "text/css; charset=utf-8")
+                        return
+                    if path == "/dashboard.js":
+                        self._send_static(web_dir / "dashboard.js", "application/javascript; charset=utf-8")
+                        return
                     if path == "/api/v1/health":
                         forwarded_https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
                         schema_ready = False
@@ -788,6 +798,32 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/usage/status":
                         ok, res = backend_ref.accounts.get_usage_status(self._bearer_token())
                         self._send_json(200 if ok else 401, res)
+                    elif path == "/api/v1/user/dashboard":
+                        ok, res = backend_ref.accounts.get_user_dashboard_data(self._bearer_token())
+                        self._send_json(200 if ok else 401, res)
+                    elif path == "/api/v1/admin/overview":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, backend_ref.accounts.get_admin_overview())
+                    elif path == "/api/v1/admin/logs":
+                        backend_ref._require_admin(self._bearer_token())
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        df = float(qs["date_from"][0]) if "date_from" in qs else None
+                        dt = float(qs["date_to"][0]) if "date_to" in qs else None
+                        logs = backend_ref.accounts.query_central_logs(
+                            event_type=qs.get("event_type", [None])[0],
+                            severity=qs.get("severity", [None])[0],
+                            user_email=qs.get("user", [None])[0],
+                            date_from=df,
+                            date_to=dt,
+                        )
+                        self._send_json(200, {"logs": logs})
+                    elif path == "/api/v1/admin/email-logs":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, {"email_logs": backend_ref.accounts.query_email_delivery_logs()})
+                    elif path == "/api/v1/admin/sms-providers":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, get_sms_provider_catalog())
                     elif path == "/api/v1/admin/users":
                         backend_ref._require_admin(self._bearer_token())
                         self._send_json(200, {"users": backend_ref.subscriptions.admin_list_users()})
