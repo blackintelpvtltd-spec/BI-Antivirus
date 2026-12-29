@@ -280,8 +280,9 @@ h3 { margin: 0 0 8px; color: var(--text); font-size: 17px; }
   .nav-toggle { display: inline-flex; }
   .nav-links {
     display: none; position: absolute; top: 70px; left: 0; right: 0;
-    background: rgba(10, 10, 12, 0.98); border-bottom: 1px solid var(--border);
+    background: #0c0d12; border-bottom: 1px solid var(--border);
     flex-direction: column; align-items: flex-start; padding: 16px 24px; gap: 12px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.75);
   }
   .nav-links.open { display: flex; }
 }
