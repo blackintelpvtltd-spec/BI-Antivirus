@@ -629,6 +629,39 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_production_server_render_entrypoint_and_otp_autologin(self):
+        import json
+        import urllib.request
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "render_srv")
+        srv.backend.accounts.email_adapter = self.mock_email
+        port = srv.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/health",
+                headers={"X-Forwarded-Proto": "https"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                health = json.loads(r.read().decode("utf-8"))
+            self.assertEqual("ok", health["status"])
+            self.assertTrue(health["tls"])
+            self.assertTrue(health["proxy_tls"])
+
+            # Verify verify_otp issues session_token for automatic login
+            srv.backend.accounts.register("autologin@example.com", "StrongPass123!", "Auto User")
+            otp_code = self.mock_email.sent_messages[-1]["otp_code"]
+            ok_v, ver_res = srv.backend.accounts.verify_otp("autologin@example.com", otp_code, purpose="verify_email")
+            self.assertTrue(ok_v)
+            self.assertTrue(ver_res["verified"])
+            self.assertIn("session_token", ver_res)
+            prof = srv.backend.accounts.get_profile(ver_res["session_token"])
+            self.assertIsNotNone(prof)
+            self.assertEqual("autologin@example.com", prof["email"])
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

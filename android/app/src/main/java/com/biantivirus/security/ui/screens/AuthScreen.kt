@@ -235,7 +235,14 @@ fun AuthScreen(
                                             statusMessage = res.message
                                             if (res.success) {
                                                 qaOtpHint = null
-                                                mode = "LOGIN"
+                                                otpInput = ""
+                                                passwordInput = ""
+                                                if (otpPurpose == "verify_email" && accountManager.isSignedIn()) {
+                                                    onStateChanged()
+                                                    onBackClick()
+                                                } else {
+                                                    mode = "LOGIN"
+                                                }
                                             }
                                         }
                                         "LOGIN" -> {

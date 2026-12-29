@@ -671,11 +671,37 @@ class AccountService:
                 return False, {"error": f"Invalid verification code. {rem} attempt(s) remaining."}
 
             conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
+            resp: Dict[str, Any] = {"verified": True, "email": clean_email, "purpose": purpose}
             if purpose == "verify_email":
                 conn.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE email = ?", (now, clean_email))
+                user = conn.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
+                if user and ("account_status" not in user.keys() or str(user["account_status"]).upper() != "SUSPENDED"):
+                    raw_token = secrets.token_urlsafe(32)
+                    tok_hash = self._hash_session_token(raw_token)
+                    conn.execute(
+                        "INSERT INTO sessions(session_hash, user_id, expires_at, created_at, revoked) VALUES (?, ?, ?, ?, 0)",
+                        (tok_hash, user["id"], now + SESSION_TTL_SECONDS, now),
+                    )
+                    sub = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (user["id"],)).fetchone()
+                    resp.update(
+                        {
+                            "session_token": raw_token,
+                            "expires_in": SESSION_TTL_SECONDS,
+                            "user": {
+                                "email": user["email"],
+                                "display_name": user["display_name"],
+                                "email_verified": True,
+                            },
+                            "subscription": {
+                                "plan_id": sub["plan_id"] if sub else "free_standard",
+                                "tier": sub["tier"] if sub else "FREE",
+                                "status": sub["status"] if sub else "ACTIVE",
+                            },
+                        }
+                    )
             self._audit(conn, clean_email, "OTP_VERIFIED", f"purpose={purpose}", now)
             conn.commit()
-            return True, {"verified": True, "email": clean_email, "purpose": purpose}
+            return True, resp
 
     def login(
         self,

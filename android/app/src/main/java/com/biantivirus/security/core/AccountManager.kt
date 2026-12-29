@@ -168,6 +168,8 @@ class AccountManager(
         if (prefs != null) prefs.edit().putBoolean(key, value).apply() else memoryBoolFallback[key] = value
     }
 
+    fun isSignedIn(): Boolean = getBool(KEY_SIGNED_IN, false)
+
     fun getBackendBaseUrl(): String {
         val stored = getStr(KEY_BACKEND_URL, "").trim()
         if (stored.isNotEmpty()) return stored
@@ -422,7 +424,21 @@ class AccountManager(
             val body = JSONObject().put("email", cleanEmail).put("otp_code", cleanOtp).put("purpose", purpose)
             val (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/verify", body)
             return if (code in 200..299) {
-                if (purpose == "verify_email") putBool(KEY_EMAIL_VERIFIED, true)
+                if (purpose == "verify_email") {
+                    putBool(KEY_EMAIL_VERIFIED, true)
+                    val tok = json.optString("session_token", "")
+                    if (tok.isNotBlank()) {
+                        val userObj = json.optJSONObject("user")
+                        val subObj = json.optJSONObject("subscription")
+                        putStr(KEY_EMAIL, userObj?.optString("email", cleanEmail) ?: cleanEmail)
+                        userObj?.optString("display_name", "")?.takeIf { it.isNotBlank() }?.let { putStr(KEY_DISPLAY_NAME, it) }
+                        putStr(KEY_PLAN_TIER, subObj?.optString("tier", Edition.FREE.name) ?: Edition.FREE.name)
+                        putStr(KEY_REMOTE_SESSION_TOKEN, tok)
+                        putStr(KEY_SESSION_HASH, sha256Hex(tok))
+                        putBool(KEY_SIGNED_IN, true)
+                        return AuthActionResult(true, "Email verified. Signed in on BI Antivirus Free Plan.")
+                    }
+                }
                 AuthActionResult(true, "Email verification successful.")
             } else {
                 AuthActionResult(false, json.optString("error", "Verification failed."))

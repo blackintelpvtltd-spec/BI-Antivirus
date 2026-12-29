@@ -338,7 +338,9 @@ class CentralUpdateBackend:
     """Orchestrates weekly/emergency signed updates, staged rollouts, 2FA admin actions, and endpoint monitoring."""
 
     def __init__(self, backend_dir: Optional[Path] = None):
-        self.backend_dir = Path(backend_dir or (DATA_DIR / "central_backend"))
+        env_dir = os.environ.get("BI_BACKEND_DIR", "").strip()
+        resolved_dir = Path(backend_dir) if backend_dir else (Path(env_dir) if env_dir else (DATA_DIR / "central_backend"))
+        self.backend_dir = resolved_dir
         self.backend_dir.mkdir(parents=True, exist_ok=True)
         self.store = EncryptedAtRestStore(key_path=self.backend_dir / "backend_master.key")
         self.signer = Ed25519PackageSigner(store=self.store, key_file=self.backend_dir / "signing_key.enc.json")
@@ -603,20 +605,22 @@ class CentralUpdateHTTPSServer:
     def __init__(
         self,
         backend: CentralUpdateBackend,
-        certfile: Path,
-        keyfile: Path,
+        certfile: Optional[Path] = None,
+        keyfile: Optional[Path] = None,
         host: str = "127.0.0.1",
         port: int = 8443,
         ca_certfile: Optional[Path] = None,
         require_client_cert: bool = False,
+        use_tls: bool = True,
     ):
         self.backend = backend
         self.host = host
         self.port = port
-        self.certfile = Path(certfile)
-        self.keyfile = Path(keyfile)
+        self.certfile = Path(certfile) if certfile else None
+        self.keyfile = Path(keyfile) if keyfile else None
         self.ca_certfile = Path(ca_certfile) if ca_certfile else None
         self.require_client_cert = require_client_cert
+        self.use_tls = bool(use_tls)
         self._httpd: Optional[_ThreadedHTTPSServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -635,6 +639,7 @@ class CentralUpdateHTTPSServer:
         if self._httpd:
             return self.port
         backend_ref = self.backend
+        srv_use_tls = self.use_tls
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
@@ -682,11 +687,13 @@ class CentralUpdateHTTPSServer:
                 path = urlparse(self.path).path
                 try:
                     if path == "/api/v1/health":
+                        forwarded_https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
                         self._send_json(
                             200,
                             {
                                 "status": "ok",
-                                "tls": True,
+                                "tls": bool(srv_use_tls or forwarded_https),
+                                "proxy_tls": not srv_use_tls,
                                 "service": "BI-Central-Update",
                                 "accounts_db": "ok",
                                 "email_mode": backend_ref.accounts.email_adapter.mode_name,
@@ -909,8 +916,9 @@ class CentralUpdateHTTPSServer:
                     self._send_json(500, {"error": redact_sensitive_data(str(e))})
 
         httpd = _ThreadedHTTPSServer((self.host, self.port), Handler)
-        ssl_ctx = self._build_ssl_context()
-        httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
+        if self.use_tls:
+            ssl_ctx = self._build_ssl_context()
+            httpd.socket = ssl_ctx.wrap_socket(httpd.socket, server_side=True)
         self._httpd = httpd
         self.port = httpd.server_address[1]
         self._thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="BI-CentralUpdateHTTPS")
