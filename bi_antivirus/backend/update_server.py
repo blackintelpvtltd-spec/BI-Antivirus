@@ -745,6 +745,16 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/payments/history":
                         ok, res = backend_ref.subscriptions.get_user_payment_history(self._bearer_token())
                         self._send_json(200 if ok else 401, {"payments": res} if ok else {"error": "Authentication required."})
+                    elif path == "/api/v1/payments/gateways":
+                        self._send_json(200, backend_ref.subscriptions.get_payment_gateway_capabilities())
+                    elif path == "/api/v1/payments/invoice":
+                        qs = urlparse(self.path).query
+                        oid = ""
+                        for part in qs.split("&"):
+                            if part.startswith("order_id="):
+                                oid = part.split("=", 1)[1]
+                        ok, res = backend_ref.subscriptions.get_invoice_details(self._bearer_token(), oid)
+                        self._send_json(200 if ok else (404 if "not found" in res.get("error", "").lower() else 401), res)
                     elif path == "/api/v1/usage/status":
                         ok, res = backend_ref.accounts.get_usage_status(self._bearer_token())
                         self._send_json(200 if ok else 401, res)
@@ -772,6 +782,13 @@ class CentralUpdateHTTPSServer:
                         sig = self.headers.get("X-Razorpay-Signature", "")
                         evt_id = self.headers.get("X-Razorpay-Event-Id") or None
                         ok, res = backend_ref.subscriptions.process_razorpay_webhook(raw_body, sig, event_id=evt_id)
+                        self._send_json(200 if ok else 400, res)
+                        return
+                    if path == "/api/v1/payments/cashfree/webhook":
+                        raw_body = self._read_raw()
+                        sig = self.headers.get("x-webhook-signature", "")
+                        ts = self.headers.get("x-webhook-timestamp", "")
+                        ok, res = backend_ref.subscriptions.process_cashfree_webhook(raw_body, sig, ts)
                         self._send_json(200 if ok else 400, res)
                         return
                     data = self._read_json()
@@ -865,6 +882,18 @@ class CentralUpdateHTTPSServer:
                             feature_id=data.get("feature_id", "advanced_feature"),
                         )
                         code = 200 if ok else (429 if res.get("limit_reached") else 401)
+                        self._send_json(code, res)
+                    elif path == "/api/v1/payments/order":
+                        ok, res = backend_ref.subscriptions.create_payment_order(
+                            session_token=self._bearer_token(),
+                            plan_id=data.get("plan_id", ""),
+                            payment_method=data.get("method", "UPI"),
+                            gateway=data.get("gateway", "razorpay"),
+                            payment_type=data.get("payment_type", "SUBSCRIPTION"),
+                            currency=data.get("currency", "INR"),
+                            client_platform=data.get("client_platform", "android"),
+                        )
+                        code = 200 if ok else (403 if "rbi/fema" in res.get("error", "").lower() else 400)
                         self._send_json(code, res)
                     elif path == "/api/v1/payments/razorpay/order":
                         ok, res = backend_ref.subscriptions.create_razorpay_order(

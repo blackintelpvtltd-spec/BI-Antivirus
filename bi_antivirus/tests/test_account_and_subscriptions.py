@@ -790,6 +790,70 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_cashfree_backup_gateway_netbanking_rbi_fema_and_multiplatform(self):
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from unittest.mock import MagicMock, patch
+        from bi_antivirus.backend.subscription_payment_service import CashfreeAdapter, SubscriptionPaymentService
+
+        cf = CashfreeAdapter(app_id="cf_test_id", secret_key="cf_test_sec", webhook_secret="cf_wh_sec")
+        sub_svc = SubscriptionPaymentService(self.svc, cashfree=cf)
+
+        caps = sub_svc.get_payment_gateway_capabilities()
+        self.assertEqual("razorpay", caps["primary_gateway"])
+        self.assertEqual("cashfree", caps["backup_gateway"])
+        self.assertFalse(caps["live_payments_enabled"])
+        self.assertFalse(caps["autopay_enabled"])
+        self.assertIn("NETBANKING", caps["supported_methods"])
+        self.assertEqual(["android", "web", "ios"], caps["supported_platforms"])
+
+        t0 = 1_700_020_000.0
+        self.svc.register("cfbuyer@example.com", "StrongPass123!", now_ts=t0)
+        self.svc.verify_otp("cfbuyer@example.com", self.mock_email.sent_messages[-1]["otp_code"], now_ts=t0 + 2)
+        _, login_res = self.svc.login("cfbuyer@example.com", "StrongPass123!", now_ts=t0 + 5)
+        tok = login_res["session_token"]
+
+        sub_svc.admin_configure_plan("premium_yearly", "BI Premium Yearly", 59900, "YEARLY", active=True, pricing_confirmed=True, admin_username="secadmin")
+
+        # 1. International currency blocked without RBI/FEMA approval
+        ok_usd, err_usd = sub_svc.create_payment_order(tok, "premium_yearly", "CARD", gateway="cashfree", currency="USD", client_platform="web", now_ts=t0 + 10)
+        self.assertFalse(ok_usd)
+        self.assertIn("rbi/fema", err_usd["error"].lower())
+
+        # 2. Backup Cashfree order with NETBANKING on web channel
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = json.dumps({"payment_session_id": "session_cf_001"}).encode("utf-8")
+        mock_resp.__enter__.return_value = mock_resp
+        with patch("urllib.request.urlopen", return_value=mock_resp):
+            ok_ord, ord_res = sub_svc.create_payment_order(tok, "premium_yearly", "NETBANKING", gateway="cashfree", currency="INR", client_platform="web", now_ts=t0 + 15)
+        self.assertTrue(ok_ord)
+        self.assertEqual("cashfree", ord_res["gateway"])
+        self.assertEqual("web", ord_res["client_platform"])
+        oid = ord_res["order_id"]
+
+        # 3. Cashfree webhook activates subscription + duplicate blocked + invoice works
+        wh_body = json.dumps({
+            "id": "cf_evt_001",
+            "type": "PAYMENT_SUCCESS_WEBHOOK",
+            "data": {"order": {"order_id": oid}, "payment": {"cf_payment_id": "cf_pay_999"}},
+        }).encode("utf-8")
+        ts = "1700020020"
+        sig_b64 = base64.b64encode(hmac.new(b"cf_wh_sec", ts.encode("utf-8") + wh_body, hashlib.sha256).digest()).decode("ascii")
+        ok_wh, wh_res = sub_svc.process_cashfree_webhook(wh_body, sig_b64, ts, now_ts=t0 + 20)
+        self.assertTrue(ok_wh)
+        self.assertEqual("ACTIVE", wh_res["status"])
+
+        ok_dup, dup_res = sub_svc.process_cashfree_webhook(wh_body, sig_b64, ts, now_ts=t0 + 21)
+        self.assertTrue(ok_dup)
+        self.assertTrue(dup_res.get("duplicate"))
+
+        ok_inv, inv = sub_svc.get_invoice_details(tok, oid, now_ts=t0 + 25)
+        self.assertTrue(ok_inv)
+        self.assertEqual(59900, inv["amount_paise"])
+        self.assertEqual("PAID", inv["status"])
+
 
 if __name__ == "__main__":
     unittest.main()
