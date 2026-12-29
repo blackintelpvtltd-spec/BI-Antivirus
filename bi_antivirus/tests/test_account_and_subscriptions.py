@@ -1019,7 +1019,14 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "web_srv")
         port = srv.start()
         try:
-            for path, expected in (("/", "BI ANTIVIRUS"), ("/styles.css", "#d4af37"), ("/app.js", "/api/v1/auth/login")):
+            for path, expected in (
+                ("/", "BI ANTIVIRUS"),
+                ("/styles.css", "#d4af37"),
+                ("/app.js", "/api/v1/auth/login"),
+                ("/privacy", "Privacy Policy"),
+                ("/terms", "Terms of Service"),
+                ("/refund", "Refund"),
+            ):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
                     self.assertEqual(200, r.status)
                     self.assertIn(expected, r.read().decode("utf-8"))

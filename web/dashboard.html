@@ -4,74 +4,138 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BI Antivirus — Enterprise Command Center</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/dashboard.css" />
 </head>
 <body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+  <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
   <div class="shell">
-    <aside class="sidebar" aria-label="Command Center Navigation">
-      <div class="sb-brand">
-        <span class="sb-badge">BI</span>
-        <div>
-          <strong>BI ANTIVIRUS</strong>
-          <small>Command Center</small>
-        </div>
+    <aside id="sidebar" class="sidebar" aria-label="Command Center Navigation">
+      <div class="sb-top">
+        <a href="/" class="sb-brand">
+          <span class="sb-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+              <path d="M9 12l2 2 4-4"/>
+            </svg>
+          </span>
+          <div>
+            <strong>BI ANTIVIRUS</strong>
+            <small>Command Center</small>
+          </div>
+        </a>
+        <button type="button" id="sidebar-close" class="icon-btn mobile-only" aria-label="Close navigation">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
       </div>
-      <nav class="sb-nav">
-        <button type="button" class="nav-item active" data-view="user-view">User Security</button>
-        <button type="button" class="nav-item" data-view="admin-view">Admin Operations</button>
-        <button type="button" class="nav-item" data-view="logs-view">Centralized Logs</button>
-        <button type="button" class="nav-item" data-view="sms-view">SMS &amp; Email Status</button>
-        <a href="/" class="nav-link">Public Website</a>
+
+      <nav class="sb-nav" aria-label="Command Center Views">
+        <button type="button" class="nav-item active" data-view="user-view">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/></svg>
+          <span>User Security</span>
+        </button>
+        <button type="button" class="nav-item" data-view="admin-view">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Admin Operations</span>
+        </button>
+        <button type="button" class="nav-item" data-view="logs-view">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          <span>Centralized Logs</span>
+        </button>
+        <button type="button" class="nav-item" data-view="sms-view">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+          <span>SMS &amp; Email Status</span>
+        </button>
+        <div class="sb-divider"></div>
+        <a href="/" class="nav-link">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+          <span>Public Website</span>
+        </a>
+        <a href="/privacy" class="nav-link">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span>Legal &amp; Privacy</span>
+        </a>
       </nav>
+
       <div class="sb-footer">
-        <span id="svc-pill" class="pill">Checking service...</span>
+        <span id="svc-pill" class="pill pill-live"><span class="dot" aria-hidden="true"></span>Checking service...</span>
       </div>
     </aside>
 
     <main class="workspace">
       <header class="topbar">
-        <div>
-          <h1>Cybersecurity Command Center</h1>
-          <p id="topbar-sub" class="muted">Real-time backend telemetry — zero fabricated metrics</p>
+        <div class="topbar-left">
+          <button type="button" id="sidebar-open" class="icon-btn mobile-only" aria-label="Open navigation">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div>
+            <h1>Cybersecurity Command Center</h1>
+            <p id="topbar-sub" class="muted small">Real-time backend telemetry — zero fabricated metrics</p>
+          </div>
         </div>
         <div class="mode-badges">
           <span id="db-badge" class="pill">DB: ...</span>
           <span id="email-badge" class="pill">Email: ...</span>
+          <button type="button" id="refresh-health-btn" class="btn-outline btn-sm" title="Refresh backend telemetry">Refresh</button>
         </div>
       </header>
 
       <!-- USER VIEW -->
       <section id="user-view" class="view active">
         <div class="grid-cards">
-          <div class="glass-card">
-            <h3>Protection Status</h3>
+          <div class="glass-card kpi-card">
+            <span class="kpi-label">Protection Status</span>
             <p id="u-protection" class="metric">Sign In Required</p>
             <p class="muted small">Core Antivirus: Unlimited on Free Plan</p>
           </div>
-          <div class="glass-card">
-            <h3>Subscription Tier</h3>
+          <div class="glass-card kpi-card">
+            <span class="kpi-label">Subscription Tier</span>
             <p id="u-tier" class="metric">—</p>
             <p id="u-quota" class="muted small">Daily Advanced Quota: —</p>
+            <div class="progress-track" aria-hidden="true"><div id="u-quota-bar" class="progress-fill" style="width: 0%"></div></div>
           </div>
-          <div class="glass-card">
-            <h3>Account Identity</h3>
+          <div class="glass-card kpi-card">
+            <span class="kpi-label">Account Identity</span>
             <p id="u-email" class="metric small-metric">Guest</p>
-            <button type="button" id="u-logout-btn" class="btn-outline hidden">Sign Out</button>
+            <div class="kpi-actions">
+              <button type="button" id="u-logout-btn" class="btn-outline btn-sm hidden">Sign Out</button>
+              <a href="/#account" id="u-register-link" class="muted small">Need an account or OTP?</a>
+            </div>
           </div>
         </div>
 
         <div class="grid-2">
           <div class="glass-card" id="u-auth-card">
-            <h3>User Sign In</h3>
+            <div class="card-header-row">
+              <h3>User Sign In</h3>
+              <span class="badge badge-gold">Bearer Session</span>
+            </div>
             <form id="u-login-form" class="form-col">
-              <label>Email <input type="email" id="u-login-email" required /></label>
-              <label>Password <input type="password" id="u-login-pass" required /></label>
-              <button type="submit" class="btn-gold">Sign In to User Dashboard</button>
-              <p id="u-login-msg" class="muted small"></p>
+              <label>Email Address
+                <input type="email" id="u-login-email" placeholder="you@example.com" required autocomplete="email" />
+              </label>
+              <label>Password
+                <input type="password" id="u-login-pass" placeholder="••••••••" required autocomplete="current-password" />
+              </label>
+              <button type="submit" id="u-login-btn" class="btn-gold">Sign In to User Dashboard</button>
+              <p id="u-login-msg" class="muted small" role="status"></p>
             </form>
           </div>
+
           <div class="glass-card">
-            <h3>User Activity &amp; Email Delivery Metadata</h3>
+            <div class="card-header-row">
+              <h3>User Activity &amp; Email Delivery Metadata</h3>
+              <input type="search" id="u-event-search" class="input-sm" placeholder="Filter events..." aria-label="Filter user events" />
+            </div>
+            <div id="u-events-skel" class="skeleton-stack hidden" aria-hidden="true">
+              <div class="skeleton-line"></div>
+              <div class="skeleton-line w-80"></div>
+            </div>
             <div class="table-wrap">
               <table>
                 <thead><tr><th>Event</th><th>Severity</th><th>Details</th></tr></thead>
@@ -85,35 +149,61 @@
       <!-- ADMIN VIEW -->
       <section id="admin-view" class="view">
         <div class="glass-card" id="admin-auth-box">
-          <h3>2FA Admin Authorization Required</h3>
-          <p class="muted small">Admin metrics, fleet devices, and centralized logs require password + TOTP 2FA verification.</p>
+          <div class="card-header-row">
+            <h3>2FA Admin Authorization Required</h3>
+            <span class="badge badge-gold">Password + TOTP</span>
+          </div>
+          <p class="muted small">Admin metrics, user registry, email logs, and centralized logs require password + 6-digit TOTP 2FA verification.</p>
           <form id="a-login-form" class="form-row">
-            <input type="text" id="a-user" placeholder="Admin username" required />
-            <input type="password" id="a-pass" placeholder="Admin password" required />
-            <input type="text" id="a-totp" placeholder="6-digit TOTP (step 2)" maxlength="6" />
-            <button type="submit" class="btn-gold">Authenticate Admin</button>
+            <input type="text" id="a-user" placeholder="Admin username" required autocomplete="username" />
+            <input type="password" id="a-pass" placeholder="Admin password" required autocomplete="current-password" />
+            <input type="text" id="a-totp" placeholder="6-digit TOTP (step 2)" maxlength="6" inputmode="numeric" />
+            <button type="submit" id="a-login-btn" class="btn-gold">Authenticate Admin</button>
           </form>
-          <p id="a-auth-msg" class="muted small"></p>
+          <p id="a-auth-msg" class="muted small" role="status"></p>
         </div>
 
         <div id="admin-data-box" class="hidden">
           <div class="grid-cards">
-            <div class="glass-card"><h3>Total Users</h3><p id="a-users" class="metric">0</p></div>
-            <div class="glass-card"><h3>Verified Users</h3><p id="a-verified" class="metric">0</p></div>
-            <div class="glass-card"><h3>OTP Accepted / Rejected</h3><p id="a-otp" class="metric">0 / 0</p></div>
-            <div class="glass-card"><h3>Error / Critical Logs</h3><p id="a-errors" class="metric">0</p></div>
+            <div class="glass-card kpi-card"><span class="kpi-label">Total Users</span><p id="a-users" class="metric">0</p></div>
+            <div class="glass-card kpi-card"><span class="kpi-label">Verified Users</span><p id="a-verified" class="metric">0</p></div>
+            <div class="glass-card kpi-card"><span class="kpi-label">OTP Accepted / Rejected</span><p id="a-otp" class="metric">0 / 0</p></div>
+            <div class="glass-card kpi-card"><span class="kpi-label">Error / Critical Logs</span><p id="a-errors" class="metric">0</p></div>
           </div>
+
           <div class="glass-card">
-            <h3>Telemetry Chart (Real Backend Counts)</h3>
-            <svg id="admin-chart" viewBox="0 0 600 120" class="chart-svg" aria-label="Backend Telemetry Chart"></svg>
+            <div class="card-header-row">
+              <h3>Telemetry Chart (Real Backend Counts)</h3>
+              <button type="button" id="a-logout-btn" class="btn-outline btn-sm">Admin Sign Out</button>
+            </div>
+            <svg id="admin-chart" viewBox="0 0 640 150" class="chart-svg" aria-label="Backend Telemetry Chart"></svg>
           </div>
-          <div class="glass-card">
-            <h3>Registered Accounts</h3>
-            <div class="table-wrap">
-              <table>
-                <thead><tr><th>Email</th><th>Verified</th><th>Status</th><th>Plan</th></tr></thead>
-                <tbody id="a-users-body"></tbody>
-              </table>
+
+          <div class="grid-2">
+            <div class="glass-card">
+              <div class="card-header-row">
+                <h3>Registered Accounts</h3>
+                <input type="search" id="a-user-search" class="input-sm" placeholder="Search email..." aria-label="Search registered users" />
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Email</th><th>Verified</th><th>Status</th><th>Plan</th></tr></thead>
+                  <tbody id="a-users-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="glass-card">
+              <div class="card-header-row">
+                <h3>Recent Email Delivery Metadata</h3>
+                <span class="badge badge-muted">No OTPs Logged</span>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Recipient</th><th>Purpose</th><th>Status</th></tr></thead>
+                  <tbody id="a-email-logs-body"><tr><td colspan="3" class="muted">No email delivery logs recorded.</td></tr></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>
@@ -122,12 +212,22 @@
       <!-- CENTRALIZED LOGS VIEW -->
       <section id="logs-view" class="view">
         <div class="glass-card">
-          <h3>Centralized Security &amp; Audit Logs (Admin 2FA Required)</h3>
+          <div class="card-header-row">
+            <h3>Centralized Security &amp; Audit Logs (Admin 2FA Required)</h3>
+            <span id="logs-count-badge" class="badge badge-muted">0 rows</span>
+          </div>
           <div class="filter-row">
-            <select id="f-severity"><option value="">All Severities</option><option>INFO</option><option>WARN</option><option>ERROR</option><option>CRITICAL</option></select>
-            <input type="text" id="f-event" placeholder="Event type" />
-            <input type="text" id="f-user" placeholder="User email" />
+            <select id="f-severity" aria-label="Filter by severity">
+              <option value="">All Severities</option>
+              <option value="INFO">INFO</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+              <option value="CRITICAL">CRITICAL</option>
+            </select>
+            <input type="text" id="f-event" placeholder="Event type" aria-label="Filter by event type" />
+            <input type="text" id="f-user" placeholder="User email" aria-label="Filter by user email" />
             <button type="button" id="f-apply" class="btn-gold">Filter Logs</button>
+            <button type="button" id="f-reset" class="btn-outline">Reset</button>
           </div>
           <div class="table-wrap">
             <table>
@@ -142,11 +242,21 @@
       <section id="sms-view" class="view">
         <div class="grid-2">
           <div class="glass-card">
-            <h3>Resend Email Status</h3>
+            <div class="card-header-row">
+              <h3>Resend Email Status</h3>
+              <span id="email-mode-pill" class="badge badge-gold">Checking...</span>
+            </div>
             <p id="email-status-detail" class="muted">Loading...</p>
+            <div id="storage-warning" class="callout hidden">
+              <strong>Storage Notice:</strong> Backend currently reports <code>ephemeral_testing</code> (SQLite). Configure <code>DATABASE_URL</code> with Neon Free PostgreSQL in Render for durable persistence.
+            </div>
           </div>
+
           <div class="glass-card">
-            <h3>Indian SMS OTP Providers (Disabled Pending Approval)</h3>
+            <div class="card-header-row">
+              <h3>Indian SMS OTP Providers (Disabled Pending Approval)</h3>
+              <span class="badge badge-muted">BI_SMS_LIVE_ENABLED=0</span>
+            </div>
             <div id="sms-providers-list" class="muted small">Authenticate as Admin to inspect provider readiness.</div>
           </div>
         </div>

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — BI Antivirus (Black Intel Security)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a href="/" class="brand">
+        <span class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/><path d="M9 12l2 2 4-4"/></svg>
+        </span>
+        <span><strong>BI ANTIVIRUS</strong><small>Black Intel Security</small></span>
+      </a>
+      <nav aria-label="Legal page navigation" class="nav-links">
+        <a href="/">Home</a>
+        <a href="/dashboard">Command Center</a>
+        <a href="/terms">Terms</a>
+        <a href="/refund">Refund Policy</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="section">
+    <div class="container legal-shell">
+      <p class="eyebrow">BLACK INTEL LEGAL</p>
+      <h1>Privacy Policy</h1>
+      <p class="lead">How BI Antivirus handles account credentials, email OTP verification, and security telemetry.</p>
+      <div class="grid-2 legal-grid">
+        <article class="card">
+          <h3>1. Credential &amp; OTP Protection</h3>
+          <p class="muted">Account passwords are hashed using PBKDF2-HMAC-SHA256 with unique per-user salts. Six-digit email verification OTPs are stored as salted SHA-256 digests with strict 5-minute expiry and 5-attempt limits. Raw passwords and OTPs are never logged or exposed in API responses.</p>
+        </article>
+        <article class="card">
+          <h3>2. On-Device Scanning</h3>
+          <p class="muted">Android APK signature checks, DEX heuristic analysis, archive zip-slip inspection, and privacy exposure audits run locally on your device. Private or user-owned APKs are never uploaded to public third-party services.</p>
+        </article>
+        <article class="card">
+          <h3>3. Security &amp; Email Metadata</h3>
+          <p class="muted">The backend records minimal audit metadata (event type, severity, timestamp, and email delivery status) for security monitoring and abuse prevention. Account data is strictly isolated per authenticated user session.</p>
+        </article>
+        <article class="card">
+          <h3>4. No Data Selling</h3>
+          <p class="muted">Black Intel Security does not sell, rent, or trade user email addresses, scan histories, or device telemetry to advertisers or data brokers.</p>
+        </article>
+      </div>
+      <div class="cta-row">
+        <a href="/" class="btn btn-gold">Back to BI Antivirus Home</a>
+        <a href="/dashboard" class="btn btn-outline">Open Command Center</a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <p>BI Antivirus — Black Intel Security</p>
+      <div class="footer-links">
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
+        <a href="/refund">Refund</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

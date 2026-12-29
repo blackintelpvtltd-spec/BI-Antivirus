@@ -34,6 +34,8 @@ TABLES = (
     "admin_plan_configs",
     "daily_feature_usage",
     "account_audit_log",
+    "email_delivery_logs",
+    "central_security_logs",
 )
 
 

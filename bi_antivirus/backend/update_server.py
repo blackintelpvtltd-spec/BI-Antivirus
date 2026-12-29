@@ -725,6 +725,15 @@ class CentralUpdateHTTPSServer:
                     if path == "/dashboard.js":
                         self._send_static(web_dir / "dashboard.js", "application/javascript; charset=utf-8")
                         return
+                    if path in ("/privacy", "/privacy.html"):
+                        self._send_static(web_dir / "privacy.html", "text/html; charset=utf-8")
+                        return
+                    if path in ("/terms", "/terms.html"):
+                        self._send_static(web_dir / "terms.html", "text/html; charset=utf-8")
+                        return
+                    if path in ("/refund", "/refund.html"):
+                        self._send_static(web_dir / "refund.html", "text/html; charset=utf-8")
+                        return
                     if path == "/api/v1/health":
                         forwarded_https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
                         schema_ready = False

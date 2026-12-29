@@ -2,6 +2,36 @@
   const U_TOK = "bi_web_session_token";
   const A_TOK = "bi_admin_session_token";
   let challengeToken = "";
+  let cachedUserEvents = [];
+  let cachedAdminUsers = [];
+
+  const sidebar = document.getElementById("sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  const openBtn = document.getElementById("sidebar-open");
+  const closeBtn = document.getElementById("sidebar-close");
+
+  function setDrawer(open) {
+    if (!sidebar || !backdrop) return;
+    sidebar.classList.toggle("open", open);
+    backdrop.classList.toggle("hidden", !open);
+  }
+  if (openBtn) openBtn.addEventListener("click", () => setDrawer(true));
+  if (closeBtn) closeBtn.addEventListener("click", () => setDrawer(false));
+  if (backdrop) backdrop.addEventListener("click", () => setDrawer(false));
+
+  function showToast(msg, isErr = false) {
+    const root = document.getElementById("toast-root");
+    if (!root) return;
+    const t = document.createElement("div");
+    t.className = `toast${isErr ? " err" : ""}`;
+    t.textContent = msg;
+    root.appendChild(t);
+    setTimeout(() => t.remove(), 4000);
+  }
+
+  function esc(val) {
+    return String(val ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -9,6 +39,7 @@
       document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
       btn.classList.add("active");
       document.getElementById(btn.dataset.view).classList.add("active");
+      setDrawer(false);
     });
   });
 
@@ -22,18 +53,44 @@
 
   async function loadHealth() {
     const r = await api("/api/v1/health");
-    if (!r.ok) return;
-    document.getElementById("svc-pill").textContent = `Service: ${r.data.status}`;
-    document.getElementById("db-badge").textContent = `DB: ${r.data.db_engine} (${r.data.storage_persistence})`;
-    document.getElementById("email-badge").textContent = `Email: ${r.data.email_mode}`;
+    if (!r.ok) {
+      document.getElementById("svc-pill").innerHTML = `<span class="dot" style="background:#ef4444"></span>Service: offline`;
+      return;
+    }
+    const d = r.data;
+    document.getElementById("svc-pill").innerHTML = `<span class="dot"></span>Service: ${esc(d.status)}`;
+    document.getElementById("db-badge").textContent = `DB: ${d.db_engine} (${d.storage_persistence})`;
+    document.getElementById("email-badge").textContent = `Email: ${d.email_mode}`;
+    document.getElementById("email-mode-pill").textContent = d.email_mode || "Unknown";
     document.getElementById("email-status-detail").textContent =
-      `Adapter: ${r.data.email_mode} | Schema v${r.data.schema_version} | Production Ready: ${r.data.production_ready}`;
+      `Adapter: ${d.email_mode} | Schema v${d.schema_version} | DB Engine: ${d.db_engine} (${d.storage_persistence})`;
+    const warn = document.getElementById("storage-warning");
+    if (warn) warn.classList.toggle("hidden", d.storage_persistence === "persistent_postgres");
+  }
+
+  function renderUserEvents(filterText = "") {
+    const q = filterText.trim().toLowerCase();
+    const rows = cachedUserEvents.filter(
+      (e) => !q || String(e.event_type).toLowerCase().includes(q) || String(e.details).toLowerCase().includes(q)
+    );
+    const tbody = document.getElementById("u-events-body");
+    tbody.innerHTML = rows.length
+      ? rows
+          .map(
+            (e) =>
+              `<tr><td class="mono">${esc(e.event_type)}</td><td><span class="badge sev-${esc(e.severity)}">${esc(e.severity)}</span></td><td>${esc(e.details)}</td></tr>`
+          )
+          .join("")
+      : `<tr><td colspan="3" class="muted">${cachedUserEvents.length ? "No matching events." : "No events recorded yet."}</td></tr>`;
   }
 
   async function loadUserDashboard() {
     const tok = sessionStorage.getItem(U_TOK) || "";
     if (!tok) return;
+    const skel = document.getElementById("u-events-skel");
+    if (skel) skel.classList.remove("hidden");
     const r = await api("/api/v1/user/dashboard", "GET", null, tok);
+    if (skel) skel.classList.add("hidden");
     if (!r.ok) {
       sessionStorage.removeItem(U_TOK);
       return;
@@ -42,19 +99,35 @@
     document.getElementById("u-protection").textContent = "Protected (Unlimited Core AV)";
     document.getElementById("u-tier").textContent = profile.tier;
     document.getElementById("u-quota").textContent = usage.unlimited ? "Unlimited" : `${usage.used_today}/${usage.daily_limit} used today (UTC)`;
+    const pct = usage.unlimited ? 100 : Math.min(100, Math.round((usage.used_today / Math.max(1, usage.daily_limit)) * 100));
+    document.getElementById("u-quota-bar").style.width = `${pct}%`;
     document.getElementById("u-email").textContent = profile.email;
     document.getElementById("u-logout-btn").classList.remove("hidden");
-    const tbody = document.getElementById("u-events-body");
-    tbody.innerHTML = recent_events.length
-      ? recent_events.map((e) => `<tr><td>${e.event_type}</td><td>${e.severity}</td><td>${e.details}</td></tr>`).join("")
-      : `<tr><td colspan="3" class="muted">No events recorded yet.</td></tr>`;
+    cachedUserEvents = recent_events || [];
+    renderUserEvents(document.getElementById("u-event-search").value);
+  }
+
+  function renderAdminUsers(filterText = "") {
+    const q = filterText.trim().toLowerCase();
+    const rows = cachedAdminUsers.filter((u) => !q || String(u.email).toLowerCase().includes(q));
+    document.getElementById("a-users-body").innerHTML = rows.length
+      ? rows
+          .map(
+            (u) =>
+              `<tr><td class="mono">${esc(u.email)}</td><td>${u.email_verified ? "Yes" : "No"}</td><td>${esc(u.account_status)}</td><td><span class="badge badge-gold">${esc(u.tier)}</span></td></tr>`
+          )
+          .join("")
+      : `<tr><td colspan="4" class="muted">No matching accounts.</td></tr>`;
   }
 
   async function loadAdminData() {
     const tok = sessionStorage.getItem(A_TOK) || "";
     if (!tok) return;
     const ov = await api("/api/v1/admin/overview", "GET", null, tok);
-    if (!ov.ok) return;
+    if (!ov.ok) {
+      sessionStorage.removeItem(A_TOK);
+      return;
+    }
     document.getElementById("admin-auth-box").classList.add("hidden");
     document.getElementById("admin-data-box").classList.remove("hidden");
     document.getElementById("a-users").textContent = ov.data.total_users;
@@ -63,31 +136,51 @@
     document.getElementById("a-errors").textContent = ov.data.error_events;
 
     const bars = [
-      ["Users", ov.data.total_users],
-      ["Verified", ov.data.verified_users],
-      ["OTP OK", ov.data.email_otp_accepted],
-      ["Errors", ov.data.error_events],
+      ["Total Users", ov.data.total_users, "#d4af37"],
+      ["Verified", ov.data.verified_users, "#10b981"],
+      ["OTP Accepted", ov.data.email_otp_accepted, "#f3cf65"],
+      ["OTP Rejected", ov.data.email_otp_rejected, "#f59e0b"],
+      ["Errors", ov.data.error_events, "#ef4444"],
     ];
     const maxVal = Math.max(1, ...bars.map((b) => b[1]));
-    document.getElementById("admin-chart").innerHTML = bars
-      .map(([lbl, val], idx) => {
-        const h = Math.round((val / maxVal) * 70);
-        const x = 40 + idx * 140;
-        return `<rect x="${x}" y="${90 - h}" width="48" height="${h}" fill="#d4af37" rx="4"/><text x="${x}" y="110" fill="#9ca3af" font-size="11">${lbl} (${val})</text>`;
+    const grid = [30, 60, 90, 115].map((y) => `<line x1="24" y1="${y}" x2="616" y2="${y}" stroke="#1d202d" stroke-width="1"/>`).join("");
+    const svgBars = bars
+      .map(([lbl, val, color], idx) => {
+        const h = Math.max(2, Math.round((val / maxVal) * 84));
+        const x = 44 + idx * 116;
+        return `<rect x="${x}" y="${115 - h}" width="46" height="${h}" fill="${color}" rx="5"><title>${esc(lbl)}: ${val}</title></rect><text x="${x + 23}" y="${108 - h}" text-anchor="middle" fill="#f3f4f6" font-size="11" font-weight="600">${val}</text><text x="${x + 23}" y="135" text-anchor="middle" fill="#9ca3af" font-size="11">${esc(lbl)}</text>`;
       })
       .join("");
+    document.getElementById("admin-chart").innerHTML = grid + svgBars;
 
-    const usersRes = await api("/api/v1/admin/users", "GET", null, tok);
+    const [usersRes, smsRes, emailRes] = await Promise.all([
+      api("/api/v1/admin/users", "GET", null, tok),
+      api("/api/v1/admin/sms-providers", "GET", null, tok),
+      api("/api/v1/admin/email-logs", "GET", null, tok),
+    ]);
     if (usersRes.ok) {
-      document.getElementById("a-users-body").innerHTML = (usersRes.data.users || [])
-        .map((u) => `<tr><td>${u.email}</td><td>${u.email_verified ? "Yes" : "No"}</td><td>${u.account_status}</td><td>${u.tier}</td></tr>`)
-        .join("");
+      cachedAdminUsers = usersRes.data.users || [];
+      renderAdminUsers(document.getElementById("a-user-search").value);
     }
-    const smsRes = await api("/api/v1/admin/sms-providers", "GET", null, tok);
     if (smsRes.ok) {
       document.getElementById("sms-providers-list").innerHTML = (smsRes.data.providers || [])
-        .map((p) => `<p><strong>${p.name}</strong>: ${p.india_otp_rate} | DLT: ${p.dlt_required ? "Required" : "Optional"} | Configured: ${p.configured}</p>`)
+        .map(
+          (p) =>
+            `<div style="padding:8px 0;border-bottom:1px solid #232634"><strong>${esc(p.name)}</strong> — ${esc(p.india_otp_rate)}<br><span class="muted">DLT: ${p.dlt_required ? "Mandatory" : "Optional"} | Live: ${p.configured ? "Configured" : "Disabled"}</span></div>`
+        )
         .join("");
+    }
+    if (emailRes.ok) {
+      const elogs = emailRes.data.email_logs || [];
+      document.getElementById("a-email-logs-body").innerHTML = elogs.length
+        ? elogs
+            .slice(0, 15)
+            .map(
+              (m) =>
+                `<tr><td class="mono">${esc(m.recipient)}</td><td>${esc(m.purpose)}</td><td><span class="badge ${m.status === "SENT" ? "sev-INFO" : "sev-WARN"}">${esc(m.status)}</span></td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="3" class="muted">No email delivery logs recorded.</td></tr>`;
     }
     await loadLogs();
   }
@@ -104,24 +197,46 @@
     if (usr) qs.set("user", usr);
     const res = await api(`/api/v1/admin/logs?${qs.toString()}`, "GET", null, tok);
     if (res.ok) {
-      document.getElementById("logs-body").innerHTML = (res.data.logs || [])
-        .map((l) => `<tr><td>${new Date(l.created_at * 1000).toISOString()}</td><td>${l.event_type}</td><td>${l.severity}</td><td>${l.user_email}</td><td>${l.details}</td></tr>`)
-        .join("") || `<tr><td colspan="5" class="muted">No matching logs.</td></tr>`;
+      const logs = res.data.logs || [];
+      document.getElementById("logs-count-badge").textContent = `${logs.length} rows`;
+      document.getElementById("logs-body").innerHTML = logs.length
+        ? logs
+            .map(
+              (l) =>
+                `<tr><td class="mono">${esc(new Date(l.created_at * 1000).toISOString())}</td><td class="mono">${esc(l.event_type)}</td><td><span class="badge sev-${esc(l.severity)}">${esc(l.severity)}</span></td><td class="mono">${esc(l.user_email)}</td><td>${esc(l.details)}</td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="5" class="muted">No matching logs.</td></tr>`;
     }
   }
 
+  document.getElementById("u-event-search").addEventListener("input", (e) => renderUserEvents(e.target.value));
+  document.getElementById("a-user-search").addEventListener("input", (e) => renderAdminUsers(e.target.value));
+  document.getElementById("refresh-health-btn").addEventListener("click", async () => {
+    await loadHealth();
+    showToast("Telemetry refreshed.");
+  });
+
   document.getElementById("u-login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const r = await api("/api/v1/auth/login", "POST", {
-      email: document.getElementById("u-login-email").value.trim(),
-      password: document.getElementById("u-login-pass").value,
-    });
-    if (r.ok && r.data.session_token) {
-      sessionStorage.setItem(U_TOK, r.data.session_token);
-      document.getElementById("u-login-msg").textContent = "Signed in.";
-      await loadUserDashboard();
-    } else {
-      document.getElementById("u-login-msg").textContent = r.data.error || "Sign in failed.";
+    const btn = document.getElementById("u-login-btn");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/v1/auth/login", "POST", {
+        email: document.getElementById("u-login-email").value.trim(),
+        password: document.getElementById("u-login-pass").value,
+      });
+      if (r.ok && r.data.session_token) {
+        sessionStorage.setItem(U_TOK, r.data.session_token);
+        document.getElementById("u-login-msg").textContent = "Signed in.";
+        showToast("User dashboard synced.");
+        await loadUserDashboard();
+      } else {
+        document.getElementById("u-login-msg").textContent = r.data.error || "Sign in failed.";
+        showToast(r.data.error || "Sign in failed.", true);
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -135,29 +250,51 @@
     e.preventDefault();
     const totp = document.getElementById("a-totp").value.trim();
     const msgEl = document.getElementById("a-auth-msg");
-    if (!challengeToken || !totp) {
-      const r = await api("/api/v1/admin/login", "POST", {
-        username: document.getElementById("a-user").value.trim(),
-        password: document.getElementById("a-pass").value,
-      });
-      if (r.ok && r.data.challenge_token) {
-        challengeToken = r.data.challenge_token;
-        msgEl.textContent = "Enter your 6-digit TOTP code and click Authenticate Admin again.";
-      } else {
-        msgEl.textContent = r.data.error || "Admin login failed.";
+    const btn = document.getElementById("a-login-btn");
+    btn.disabled = true;
+    try {
+      if (!challengeToken || !totp) {
+        const r = await api("/api/v1/admin/login", "POST", {
+          username: document.getElementById("a-user").value.trim(),
+          password: document.getElementById("a-pass").value,
+        });
+        if (r.ok && r.data.challenge_token) {
+          challengeToken = r.data.challenge_token;
+          msgEl.textContent = "Step 2: Enter your 6-digit TOTP code and click Authenticate Admin.";
+          showToast("Password verified. Enter 6-digit TOTP.");
+        } else {
+          msgEl.textContent = r.data.error || "Admin login failed.";
+          showToast(r.data.error || "Admin login failed.", true);
+        }
+        return;
       }
-      return;
-    }
-    const r2 = await api("/api/v1/admin/2fa/verify", "POST", { challenge_token: challengeToken, totp_code: totp });
-    if (r2.ok && r2.data.session_token) {
-      sessionStorage.setItem(A_TOK, r2.data.session_token);
-      await loadAdminData();
-    } else {
-      msgEl.textContent = r2.data.error || "2FA verification failed.";
+      const r2 = await api("/api/v1/admin/2fa/verify", "POST", { challenge_token: challengeToken, totp_code: totp });
+      if (r2.ok && r2.data.session_token) {
+        sessionStorage.setItem(A_TOK, r2.data.session_token);
+        showToast("Admin 2FA authenticated.");
+        await loadAdminData();
+      } else {
+        msgEl.textContent = r2.data.error || "2FA verification failed.";
+        showToast(r2.data.error || "2FA verification failed.", true);
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 
+  document.getElementById("a-logout-btn").addEventListener("click", async () => {
+    await api("/api/v1/admin/logout", "POST", {}, sessionStorage.getItem(A_TOK) || "");
+    sessionStorage.removeItem(A_TOK);
+    location.reload();
+  });
+
   document.getElementById("f-apply").addEventListener("click", loadLogs);
+  document.getElementById("f-reset").addEventListener("click", () => {
+    document.getElementById("f-severity").value = "";
+    document.getElementById("f-event").value = "";
+    document.getElementById("f-user").value = "";
+    loadLogs();
+  });
 
   loadHealth();
   loadUserDashboard();

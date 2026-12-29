@@ -4,25 +4,41 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BI Antivirus — Black Intel Security</title>
-  <meta name="description" content="BI Antivirus by Black Intel: Android & Windows malware defense, APK integrity inspection, signed threat intelligence, and privacy auditing." />
+  <meta name="description" content="BI Antivirus by Black Intel: Android & Windows malware defense, APK signature & certificate verification, signed threat intelligence, and privacy auditing." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+
   <header class="site-header">
     <div class="container nav-row">
       <a href="#home" class="brand">
-        <span class="brand-badge" aria-hidden="true">BI</span>
-        <span>
+        <span class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </span>
+        <span class="brand-text">
           <strong>BI ANTIVIRUS</strong>
           <small>Black Intel Security</small>
         </span>
       </a>
-      <nav aria-label="Main navigation" class="nav-links">
-        <a href="#features">Features</a>
+
+      <button type="button" id="mobile-nav-toggle" class="nav-toggle" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="primary-nav">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+
+      <nav id="primary-nav" aria-label="Main navigation" class="nav-links">
+        <a href="#features">Capabilities</a>
         <a href="#plans">Plans</a>
-        <a href="#download">Download</a>
+        <a href="#download">Android APK</a>
         <a href="#account">Account</a>
-        <a href="/dashboard">Command Center</a>
+        <a href="/dashboard" class="nav-cta">Command Center</a>
         <a href="#faq">FAQ</a>
         <a href="#support">Support</a>
       </nav>
@@ -32,46 +48,132 @@
   <main>
     <section id="home" class="hero">
       <div class="container hero-grid">
-        <div>
-          <p class="eyebrow">BLACK INTEL CYBER DEFENSE</p>
-          <h1>Focused Mobile &amp; Desktop Malware Defense</h1>
+        <div class="hero-copy">
+          <div class="eyebrow-pill">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>BLACK INTEL CYBER DEFENSE</span>
+          </div>
+          <h1>Enterprise-Grade Mobile &amp; Desktop Malware Defense</h1>
           <p class="lead">
-            On-device APK signature &amp; certificate verification, archive zip-slip defense, privacy exposure auditing, and signed threat intelligence — with unlimited core antivirus protection on the Free plan.
+            On-device APK signing certificate verification, archive zip-slip defense, DEX heuristic inspection, privacy exposure auditing, and ECDSA-signed threat intelligence — with unlimited core antivirus protection on the Free plan.
           </p>
           <div class="cta-row">
-            <a href="#download" class="btn btn-gold">Download Android APK</a>
-            <a href="#account" class="btn btn-outline">Sign In / Create Free Account</a>
+            <a href="#download" class="btn btn-gold">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Download Android APK</span>
+            </a>
+            <a href="/dashboard" class="btn btn-outline">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+              <span>Open Command Center</span>
+            </a>
+            <a href="#account" class="btn btn-ghost">Sign In / Free Account</a>
           </div>
-          <p class="notice">Core antivirus scanning, threat detection, and security alerts are unlimited and free.</p>
+          <div class="trust-strip">
+            <span class="trust-item">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+              Unlimited Core AV
+            </span>
+            <span class="trust-item">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              PBKDF2 + Hashed OTP
+            </span>
+            <span class="trust-item">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              ECDSA Threat Intel
+            </span>
+          </div>
         </div>
-        <div class="card status-card">
-          <h2>Live Backend Status</h2>
-          <p id="backend-health-text" class="muted">Checking backend readiness...</p>
+
+        <aside class="card status-card glass" aria-label="Live Backend Telemetry">
+          <div class="card-head">
+            <div>
+              <span class="mono-label">LIVE TELEMETRY</span>
+              <h2>Backend Readiness</h2>
+            </div>
+            <span id="health-pill" class="badge badge-muted">Checking…</span>
+          </div>
+          <div id="health-skeleton" class="skeleton-stack" aria-hidden="true">
+            <div class="skeleton-line w-80"></div>
+            <div class="skeleton-line w-60"></div>
+          </div>
+          <p id="backend-health-text" class="mono-box hidden">Checking backend readiness...</p>
+          <div class="telemetry-grid">
+            <div class="tele-item">
+              <span class="tele-label">Database Engine</span>
+              <strong id="tele-db">—</strong>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Email Adapter</span>
+              <strong id="tele-email">—</strong>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Schema Version</span>
+              <strong id="tele-schema">—</strong>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Payments</span>
+              <strong>Disabled (Policy)</strong>
+            </div>
+          </div>
           <ul class="check-list">
-            <li>Server-side session validation</li>
-            <li>6-digit hashed email OTP verification</li>
-            <li>Atomic 5/day UTC quota for advanced tools</li>
-            <li>Payment checkout currently disabled pending owner approval</li>
+            <li>Server-side Bearer session validation</li>
+            <li>6-digit hashed email OTP (5-min expiry, 5 max attempts)</li>
+            <li>Atomic 5/day UTC quota for eligible advanced tools</li>
+            <li>Strict per-user telemetry &amp; audit isolation</li>
           </ul>
-        </div>
+        </aside>
       </div>
     </section>
 
     <section id="features" class="section">
       <div class="container">
-        <h2>Protection &amp; Capabilities</h2>
+        <div class="section-head">
+          <p class="eyebrow">ARCHITECTURE &amp; PROTECTION</p>
+          <h2>Defense-in-Depth Capabilities</h2>
+          <p class="muted">Every detection layer is backed by verifiable cryptographic, manifest, and heuristic checks — zero fabricated metrics.</p>
+        </div>
         <div class="grid-3">
-          <article class="card">
+          <article class="card feature-card">
+            <div class="icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z"/></svg>
+            </div>
             <h3>Unlimited Core Antivirus</h3>
-            <p>App Integrity Scan, File &amp; APK Malware Scan, Folder Security Scan, Quarantine Vault, and essential threat alerts remain unlimited on the Free plan.</p>
+            <p class="muted">App Integrity Scan, File &amp; APK Malware Scan, Folder Security Scan, Quarantine Vault, and essential threat alerts remain unlimited on the Free plan.</p>
           </article>
-          <article class="card">
-            <h3>Certificate &amp; Provenance Checks</h3>
-            <p>Inspects APK SHA-256 signing certificates, package provenance, DEX indicators, and zip-slip archive paths without weakening detection.</p>
+          <article class="card feature-card">
+            <div class="icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 1 0-16 0"/></svg>
+            </div>
+            <h3>Certificate &amp; Provenance</h3>
+            <p class="muted">Inspects APK SHA-256 signing certificates, package installer provenance, and DEX indicators without weakening malware detection.</p>
           </article>
-          <article class="card">
+          <article class="card feature-card">
+            <div class="icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            </div>
+            <h3>Archive Zip-Slip Defense</h3>
+            <p class="muted">Guards against path-traversal payloads, zip bombs, and tampered archive entries during local file and APK inspection.</p>
+          </article>
+          <article class="card feature-card">
+            <div class="icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+            </div>
             <h3>Advanced Security Suite</h3>
-            <p>Privacy Exposure Audit, Web &amp; Link Shield, QR Threat Scanner, Wi-Fi Security Audit, and Performance Center (5/day on Free, unlimited on Premium).</p>
+            <p class="muted">Privacy Exposure Audit, Web &amp; Link Shield, QR Threat Scanner, Wi-Fi Security Audit, and Performance Center (5/day Free, unlimited Premium).</p>
+          </article>
+          <article class="card feature-card">
+            <div class="icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            </div>
+            <h3>ECDSA Threat Intelligence</h3>
+            <p class="muted">Signed threat intelligence feeds with canonical payload verification and rollback protection against stale feeds.</p>
+          </article>
+          <article class="card feature-card">
+            <div class="icon-box" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            </div>
+            <h3>Unified Command Center</h3>
+            <p class="muted">Desktop-first security workspace for isolated user telemetry, 2FA TOTP admin operations, centralized logs, and delivery health.</p>
           </article>
         </div>
       </div>
@@ -79,25 +181,40 @@
 
     <section id="plans" class="section section-alt">
       <div class="container">
-        <h2>Free &amp; Premium Plans</h2>
-        <p class="muted">Commercial pricing is not yet published and payment checkout is disabled pending owner confirmation.</p>
+        <div class="section-head">
+          <p class="eyebrow">TRANSPARENT ENTITLEMENTS</p>
+          <h2>Free &amp; Premium Plans</h2>
+          <p class="muted">Commercial pricing is not yet published and live payment checkout remains disabled pending owner confirmation.</p>
+        </div>
         <div class="grid-2">
-          <article class="card">
-            <h3>BI Antivirus Free Plan</h3>
+          <article class="card plan-card">
+            <div class="plan-top">
+              <span class="badge badge-safe">Active Default</span>
+              <h3>BI Antivirus Free Plan</h3>
+            </div>
             <p class="price-tag">Free</p>
+            <p class="muted small">Assigned automatically to every registered account.</p>
             <ul class="check-list">
               <li>Unlimited Core App, File/APK &amp; Folder Malware Scans</li>
-              <li>Unlimited Quarantine &amp; Essential Threat Alerts</li>
+              <li>Unlimited Quarantine Vault &amp; Essential Threat Alerts</li>
               <li>5 daily runs of Advanced Security Tools (resets 00:00 UTC)</li>
+              <li>Guest browsing supported for public overview &amp; plans</li>
             </ul>
+            <a href="#account" class="btn btn-outline">Create Free Account</a>
           </article>
-          <article class="card card-gold">
-            <h3>BI Antivirus Premium</h3>
-            <p class="price-tag">Pricing Pending Owner Confirmation</p>
+
+          <article class="card plan-card card-gold">
+            <div class="plan-top">
+              <span class="badge badge-gold">Pending Approval</span>
+              <h3>BI Antivirus Premium</h3>
+            </div>
+            <p id="premium-price-label" class="price-tag">Pricing Pending Owner Confirmation</p>
+            <p class="muted small">Razorpay (Primary) &amp; Cashfree (Backup) architecture ready; AutoPay disabled.</p>
             <ul class="check-list">
               <li>Unlimited Advanced Security Features &amp; Deep Inspection</li>
               <li>Ad-Free Experience &amp; Priority Signed Threat Intelligence</li>
-              <li>Payment Integration Pending — No Charges</li>
+              <li>Server-side signature &amp; webhook verification architecture</li>
+              <li>No charges active — checkout disabled until approval</li>
             </ul>
             <button type="button" class="btn btn-outline" disabled>Checkout Disabled (Pending Approval)</button>
           </article>
@@ -107,57 +224,87 @@
 
     <section id="download" class="section">
       <div class="container">
-        <h2>Download BI Antivirus for Android</h2>
-        <div class="card">
-          <p><strong>Package:</strong> <code>com.biantivirus.security</code></p>
-          <p><strong>Latest Published GitHub Release:</strong> <code>v2.8.0</code></p>
-          <div class="cta-row">
-            <a class="btn btn-gold" href="https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/download/v2.8.0/BI_Antivirus_Android_v2.8.0.apk" target="_blank" rel="noopener">Download v2.8.0 APK</a>
-            <a class="btn btn-outline" href="https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.0" target="_blank" rel="noopener">Release Notes &amp; SHA-256</a>
+        <div class="section-head">
+          <p class="eyebrow">ANDROID DISTRIBUTION</p>
+          <h2>Download BI Antivirus for Android</h2>
+        </div>
+        <div class="card download-card glass">
+          <div class="download-meta">
+            <div>
+              <span class="mono-label">OFFICIAL PACKAGE</span>
+              <h3><code>com.biantivirus.security</code></h3>
+              <p class="muted">Latest Published GitHub Release: <span class="badge badge-gold">v2.8.0</span></p>
+              <p class="muted small">Candidate <code>v2.8.1</code> (versionCode 26) is built and verified locally; public GitHub release awaits physical-device OTP verification.</p>
+            </div>
+            <div class="cta-row">
+              <a class="btn btn-gold" href="https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/download/v2.8.0/BI_Antivirus_Android_v2.8.0.apk" target="_blank" rel="noopener">Download v2.8.0 APK</a>
+              <a class="btn btn-outline" href="https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.0" target="_blank" rel="noopener">Release Notes &amp; SHA-256</a>
+            </div>
           </div>
-          <p class="muted small">Candidate <code>v2.8.1</code> is built and verified locally; public GitHub release awaits physical-device OTP verification.</p>
         </div>
       </div>
     </section>
 
     <section id="account" class="section section-alt">
       <div class="container">
-        <h2>Account, OTP Verification &amp; User Dashboard</h2>
+        <div class="section-head">
+          <p class="eyebrow">AUTHENTICATION &amp; QUOTA SYNC</p>
+          <h2>Account, Email OTP &amp; User Dashboard</h2>
+          <p class="muted">Protected tools require verified login. Guest mode stays available for browsing.</p>
+        </div>
         <div class="grid-2">
-          <div class="card">
-            <div class="tab-row" role="tablist">
-              <button type="button" class="tab active" data-mode="login">Sign In</button>
-              <button type="button" class="tab" data-mode="register">Sign Up</button>
-              <button type="button" class="tab" data-mode="otp">Verify OTP</button>
+          <div class="card auth-card">
+            <div class="tab-row" role="tablist" aria-label="Authentication Modes">
+              <button type="button" class="tab active" role="tab" aria-selected="true" data-mode="login">Sign In</button>
+              <button type="button" class="tab" role="tab" aria-selected="false" data-mode="register">Sign Up</button>
+              <button type="button" class="tab" role="tab" aria-selected="false" data-mode="otp">Verify OTP</button>
+              <button type="button" class="tab" role="tab" aria-selected="false" data-mode="reset">Reset</button>
             </div>
             <form id="auth-form" class="form-stack">
               <label id="name-field" class="hidden">Display Name
-                <input type="text" id="display-name" maxlength="64" placeholder="Your name" />
+                <input type="text" id="display-name" maxlength="64" placeholder="Your name" autocomplete="name" />
               </label>
               <label>Email Address
-                <input type="email" id="email-input" required placeholder="you@example.com" />
+                <input type="email" id="email-input" required placeholder="you@example.com" autocomplete="email" />
               </label>
-              <label id="password-field">Password (min 8 chars)
-                <input type="password" id="password-input" minlength="8" placeholder="••••••••" />
+              <label id="password-field"><span id="password-label">Password (min 8 chars)</span>
+                <input type="password" id="password-input" minlength="8" placeholder="••••••••" autocomplete="current-password" />
               </label>
               <label id="otp-field" class="hidden">6-Digit Email OTP
-                <input type="text" id="otp-input" maxlength="6" pattern="[0-9]{6}" placeholder="123456" />
+                <input type="text" id="otp-input" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" placeholder="123456" autocomplete="one-time-code" />
               </label>
-              <button type="submit" id="auth-submit" class="btn btn-gold">Sign In</button>
-              <p id="auth-feedback" class="feedback" role="status"></p>
+              <div class="form-actions">
+                <button type="submit" id="auth-submit" class="btn btn-gold">Sign In</button>
+                <button type="button" id="resend-otp-btn" class="btn btn-outline hidden">Resend OTP</button>
+              </div>
+              <p id="auth-feedback" class="feedback" role="status" aria-live="polite"></p>
             </form>
           </div>
+
           <div class="card" id="dashboard-panel">
-            <h3>User Dashboard</h3>
+            <div class="card-head">
+              <h3>User Dashboard</h3>
+              <span id="dash-badge" class="badge badge-muted">Guest Mode</span>
+            </div>
             <div id="dash-guest">
-              <p class="muted">You are browsing as Guest. Sign in or create a Free account to sync your plan and daily usage quota.</p>
+              <p class="muted">You are browsing as Guest. Sign in or create a Free account to sync your plan tier, daily advanced-tool quota, and isolated security events.</p>
+              <div class="quota-box">
+                <div class="quota-row"><span>Core Antivirus</span><strong>Unlimited</strong></div>
+                <div class="quota-row"><span>Advanced Tools</span><strong>Sign in required</strong></div>
+              </div>
             </div>
             <div id="dash-user" class="hidden">
-              <p><strong>Account:</strong> <span id="dash-email"></span></p>
-              <p><strong>Plan:</strong> <span id="dash-plan"></span></p>
-              <p><strong>Advanced Daily Usage:</strong> <span id="dash-usage"></span></p>
-              <p><strong>Payment Gateway Status:</strong> <span id="dash-gw">Pending Owner Approval (Disabled)</span></p>
-              <button type="button" id="logout-btn" class="btn btn-outline">Sign Out</button>
+              <div class="quota-box">
+                <div class="quota-row"><span>Account</span><strong id="dash-email">—</strong></div>
+                <div class="quota-row"><span>Active Plan</span><strong id="dash-plan">—</strong></div>
+                <div class="quota-row"><span>Advanced Daily Usage</span><strong id="dash-usage">—</strong></div>
+                <div class="progress-track" aria-hidden="true"><div id="dash-progress" class="progress-fill" style="width: 0%"></div></div>
+                <div class="quota-row"><span>Payment Gateway</span><strong id="dash-gw">Pending Owner Approval (Disabled)</strong></div>
+              </div>
+              <div class="cta-row">
+                <a href="/dashboard" class="btn btn-gold">Open Full Command Center</a>
+                <button type="button" id="logout-btn" class="btn btn-outline">Sign Out</button>
+              </div>
             </div>
           </div>
         </div>
@@ -166,15 +313,26 @@
 
     <section id="faq" class="section">
       <div class="container">
-        <h2>Frequently Asked Questions</h2>
+        <div class="section-head">
+          <p class="eyebrow">KNOWLEDGE BASE</p>
+          <h2>Frequently Asked Questions</h2>
+        </div>
         <div class="grid-2">
-          <article class="card">
+          <article class="card faq-card">
             <h3>Is core malware scanning free?</h3>
-            <p>Yes. Core App Integrity, File/APK, Folder scanning, Quarantine, and threat alerts are unlimited on the Free plan.</p>
+            <p class="muted">Yes. Core App Integrity, File/APK, Folder scanning, Quarantine Vault, and essential threat alerts are unlimited on the Free plan.</p>
           </article>
-          <article class="card">
+          <article class="card faq-card">
             <h3>Can I browse the app without an account?</h3>
-            <p>Yes. Choose <strong>Skip / Continue as Guest</strong> after the splash screen to browse the dashboard and plans; protected tools require login.</p>
+            <p class="muted">Yes. Choose <strong>Skip / Continue as Guest</strong> after the splash screen to browse the dashboard and plans; protected tools require verified login.</p>
+          </article>
+          <article class="card faq-card">
+            <h3>How does the 5/day advanced quota work?</h3>
+            <p class="muted">Free accounts receive 5 server-enforced daily runs across eligible advanced tools, resetting automatically at 00:00 UTC.</p>
+          </article>
+          <article class="card faq-card">
+            <h3>Are live payments active right now?</h3>
+            <p class="muted">No. Both Razorpay and Cashfree remain disabled (`BI_PAYMENTS_LIVE_ENABLED=0`) and AutoPay is off until owner commercial approval.</p>
           </article>
         </div>
       </div>
@@ -183,32 +341,32 @@
     <section id="support" class="section section-alt">
       <div class="container grid-2">
         <div class="card">
-          <h2>Support &amp; Contact</h2>
-          <p>For security disclosures, account recovery, or enterprise inquiries, open an issue on our official repository:</p>
+          <h2>Support &amp; Security Disclosures</h2>
+          <p class="muted">For vulnerability disclosures, account recovery, or enterprise inquiries, open an issue on our official GitHub repository:</p>
           <p><a href="https://github.com/blackintelpvtltd-spec/BI-Antivirus" target="_blank" rel="noopener">github.com/blackintelpvtltd-spec/BI-Antivirus</a></p>
         </div>
         <div class="card" id="policies">
           <h2>Legal &amp; Policies</h2>
-          <details open>
-            <summary>Privacy Policy</summary>
-            <p class="small muted">BI Antivirus hashes passwords with PBKDF2-HMAC-SHA256 and OTPs with salted SHA-256. No secrets or raw passwords are logged or sold.</p>
-          </details>
-          <details>
-            <summary>Terms of Service</summary>
-            <p class="small muted">Free plan includes unlimited core antivirus scanning and 5 daily UTC runs of eligible advanced tools. Paid plans remain inactive until commercial launch.</p>
-          </details>
-          <details>
-            <summary>Refund Policy</summary>
-            <p class="small muted">No real charges are active yet. Once commercial billing launches, full and partial refunds will be processed via the original payment gateway.</p>
-          </details>
+          <p class="muted small">Inspect our dedicated policy documents for full details:</p>
+          <div class="cta-row">
+            <a href="/privacy" class="btn btn-outline">Privacy Policy</a>
+            <a href="/terms" class="btn btn-outline">Terms of Service</a>
+            <a href="/refund" class="btn btn-outline">Refund Policy</a>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container">
+    <div class="container footer-row">
       <p>BI Antivirus — Black Intel Security</p>
+      <div class="footer-links">
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
+        <a href="/refund">Refund</a>
+        <a href="/dashboard">Command Center</a>
+      </div>
     </div>
   </footer>
   <script src="/app.js"></script>
