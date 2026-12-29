@@ -1010,6 +1010,34 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertTrue(ok_f)
         self.assertEqual("EXPIRED", f_res["status"])
 
+    def test_website_static_routes_unpublished_pricing_and_migrate_neon_dry_run(self):
+        import json
+        import urllib.request
+        from bi_antivirus.backend.migrate_neon import main as migrate_main
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "web_srv")
+        port = srv.start()
+        try:
+            for path, expected in (("/", "BI ANTIVIRUS"), ("/styles.css", "#d4af37"), ("/app.js", "/api/v1/auth/login")):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+                    self.assertEqual(200, r.status)
+                    self.assertIn(expected, r.read().decode("utf-8"))
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/subscriptions/plans", timeout=5) as r:
+                plans = json.loads(r.read().decode("utf-8"))["plans"]
+            for p in plans:
+                if p["tier"] == "PREMIUM":
+                    self.assertFalse(p["pricing_confirmed"])
+                    self.assertIsNone(p["price_display"])
+                    self.assertIsNone(p["price_paise"])
+        finally:
+            srv.stop()
+
+        rc = migrate_main(["--sqlite", str(self.tmp_path / "web_srv" / "accounts.db"), "--backup", str(self.tmp_path / "neon_bak.json"), "--dry-run"])
+        self.assertEqual(0, rc)
+        self.assertTrue((self.tmp_path / "neon_bak.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

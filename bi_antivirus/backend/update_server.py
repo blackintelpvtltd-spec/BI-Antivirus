@@ -689,9 +689,32 @@ class CentralUpdateHTTPSServer:
                     return xff.split(",")[0].strip()
                 return str(self.client_address[0]) if self.client_address else ""
 
+            def _send_static(self, file_path: Path, content_type: str) -> None:
+                if not file_path.exists():
+                    self._send_json(404, {"error": "Not found"})
+                    return
+                body = file_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_GET(self) -> None:
                 path = urlparse(self.path).path
                 try:
+                    web_dir = Path(__file__).resolve().parent.parent.parent / "web"
+                    if path in ("/", "/index.html"):
+                        self._send_static(web_dir / "index.html", "text/html; charset=utf-8")
+                        return
+                    if path in ("/styles.css", "/web/styles.css"):
+                        self._send_static(web_dir / "styles.css", "text/css; charset=utf-8")
+                        return
+                    if path in ("/app.js", "/web/app.js"):
+                        self._send_static(web_dir / "app.js", "application/javascript; charset=utf-8")
+                        return
                     if path == "/api/v1/health":
                         forwarded_https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
                         schema_ready = False

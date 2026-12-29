@@ -259,9 +259,7 @@ class SubscriptionPaymentService:
                     )
                 return plans
 
-        # Default proposed plans (payment gateway pending/not connected; inactive until owner finalizes payments)
-        monthly_paise = int(os.environ.get("BI_PROPOSED_MONTHLY_PAISE", "9900"))
-        yearly_paise = int(os.environ.get("BI_PROPOSED_YEARLY_PAISE", "59900"))
+        # Default plans (prices remain unpublished and checkout disabled until owner confirmation)
         plans.extend(
             [
                 {
@@ -271,13 +269,13 @@ class SubscriptionPaymentService:
                     "active": False,
                     "pricing_confirmed": False,
                     "payment_gateway_status": "PENDING_NOT_CONNECTED",
-                    "price_paise": monthly_paise,
-                    "price_display": f"₹{monthly_paise // 100}/month",
+                    "price_paise": None,
+                    "price_display": None,
                     "billing_period": "MONTHLY",
                     "benefits": [
                         "Unlimited Advanced Security Features & Deep Scans",
                         "Ad-Free Experience & Priority Threat Intelligence",
-                        "Payment Gateway Pending Owner Activation",
+                        "Pricing & Payment Gateway Pending Owner Confirmation",
                     ],
                 },
                 {
@@ -287,13 +285,13 @@ class SubscriptionPaymentService:
                     "active": False,
                     "pricing_confirmed": False,
                     "payment_gateway_status": "PENDING_NOT_CONNECTED",
-                    "price_paise": yearly_paise,
-                    "price_display": f"₹{yearly_paise // 100}/year",
+                    "price_paise": None,
+                    "price_display": None,
                     "billing_period": "YEARLY",
                     "benefits": [
                         "Unlimited Advanced Security Features & Deep Scans",
                         "Ad-Free Experience & Priority Threat Intelligence",
-                        "Payment Gateway Pending Owner Activation",
+                        "Pricing & Payment Gateway Pending Owner Confirmation",
                     ],
                 },
             ]

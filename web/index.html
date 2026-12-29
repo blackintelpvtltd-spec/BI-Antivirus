@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BI Antivirus — Black Intel Security</title>
+  <meta name="description" content="BI Antivirus by Black Intel: Android & Windows malware defense, APK integrity inspection, signed threat intelligence, and privacy auditing." />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-row">
+      <a href="#home" class="brand">
+        <span class="brand-badge" aria-hidden="true">BI</span>
+        <span>
+          <strong>BI ANTIVIRUS</strong>
+          <small>Black Intel Security</small>
+        </span>
+      </a>
+      <nav aria-label="Main navigation" class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#plans">Plans</a>
+        <a href="#download">Download</a>
+        <a href="#account">Account</a>
+        <a href="#faq">FAQ</a>
+        <a href="#support">Support</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section id="home" class="hero">
+      <div class="container hero-grid">
+        <div>
+          <p class="eyebrow">BLACK INTEL CYBER DEFENSE</p>
+          <h1>Focused Mobile &amp; Desktop Malware Defense</h1>
+          <p class="lead">
+            On-device APK signature &amp; certificate verification, archive zip-slip defense, privacy exposure auditing, and signed threat intelligence — with unlimited core antivirus protection on the Free plan.
+          </p>
+          <div class="cta-row">
+            <a href="#download" class="btn btn-gold">Download Android APK</a>
+            <a href="#account" class="btn btn-outline">Sign In / Create Free Account</a>
+          </div>
+          <p class="notice">Core antivirus scanning, threat detection, and security alerts are unlimited and free.</p>
+        </div>
+        <div class="card status-card">
+          <h2>Live Backend Status</h2>
+          <p id="backend-health-text" class="muted">Checking backend readiness...</p>
+          <ul class="check-list">
+            <li>Server-side session validation</li>
+            <li>6-digit hashed email OTP verification</li>
+            <li>Atomic 5/day UTC quota for advanced tools</li>
+            <li>Payment checkout currently disabled pending owner approval</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <h2>Protection &amp; Capabilities</h2>
+        <div class="grid-3">
+          <article class="card">
+            <h3>Unlimited Core Antivirus</h3>
+            <p>App Integrity Scan, File &amp; APK Malware Scan, Folder Security Scan, Quarantine Vault, and essential threat alerts remain unlimited on the Free plan.</p>
+          </article>
+          <article class="card">
+            <h3>Certificate &amp; Provenance Checks</h3>
+            <p>Inspects APK SHA-256 signing certificates, package provenance, DEX indicators, and zip-slip archive paths without weakening detection.</p>
+          </article>
+          <article class="card">
+            <h3>Advanced Security Suite</h3>
+            <p>Privacy Exposure Audit, Web &amp; Link Shield, QR Threat Scanner, Wi-Fi Security Audit, and Performance Center (5/day on Free, unlimited on Premium).</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="plans" class="section section-alt">
+      <div class="container">
+        <h2>Free &amp; Premium Plans</h2>
+        <p class="muted">Commercial pricing is not yet published and payment checkout is disabled pending owner confirmation.</p>
+        <div class="grid-2">
+          <article class="card">
+            <h3>BI Antivirus Free Plan</h3>
+            <p class="price-tag">Free</p>
+            <ul class="check-list">
+              <li>Unlimited Core App, File/APK &amp; Folder Malware Scans</li>
+              <li>Unlimited Quarantine &amp; Essential Threat Alerts</li>
+              <li>5 daily runs of Advanced Security Tools (resets 00:00 UTC)</li>
+            </ul>
+          </article>
+          <article class="card card-gold">
+            <h3>BI Antivirus Premium</h3>
+            <p class="price-tag">Pricing Pending Owner Confirmation</p>
+            <ul class="check-list">
+              <li>Unlimited Advanced Security Features &amp; Deep Inspection</li>
+              <li>Ad-Free Experience &amp; Priority Signed Threat Intelligence</li>
+              <li>Payment Integration Pending — No Charges</li>
+            </ul>
+            <button type="button" class="btn btn-outline" disabled>Checkout Disabled (Pending Approval)</button>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="section">
+      <div class="container">
+        <h2>Download BI Antivirus for Android</h2>
+        <div class="card">
+          <p><strong>Package:</strong> <code>com.biantivirus.security</code></p>
+          <p><strong>Latest Published GitHub Release:</strong> <code>v2.8.0</code></p>
+          <div class="cta-row">
+            <a class="btn btn-gold" href="https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/download/v2.8.0/BI_Antivirus_Android_v2.8.0.apk" target="_blank" rel="noopener">Download v2.8.0 APK</a>
+            <a class="btn btn-outline" href="https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.0" target="_blank" rel="noopener">Release Notes &amp; SHA-256</a>
+          </div>
+          <p class="muted small">Candidate <code>v2.8.1</code> is built and verified locally; public GitHub release awaits physical-device OTP verification.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="account" class="section section-alt">
+      <div class="container">
+        <h2>Account, OTP Verification &amp; User Dashboard</h2>
+        <div class="grid-2">
+          <div class="card">
+            <div class="tab-row" role="tablist">
+              <button type="button" class="tab active" data-mode="login">Sign In</button>
+              <button type="button" class="tab" data-mode="register">Sign Up</button>
+              <button type="button" class="tab" data-mode="otp">Verify OTP</button>
+            </div>
+            <form id="auth-form" class="form-stack">
+              <label id="name-field" class="hidden">Display Name
+                <input type="text" id="display-name" maxlength="64" placeholder="Your name" />
+              </label>
+              <label>Email Address
+                <input type="email" id="email-input" required placeholder="you@example.com" />
+              </label>
+              <label id="password-field">Password (min 8 chars)
+                <input type="password" id="password-input" minlength="8" placeholder="••••••••" />
+              </label>
+              <label id="otp-field" class="hidden">6-Digit Email OTP
+                <input type="text" id="otp-input" maxlength="6" pattern="[0-9]{6}" placeholder="123456" />
+              </label>
+              <button type="submit" id="auth-submit" class="btn btn-gold">Sign In</button>
+              <p id="auth-feedback" class="feedback" role="status"></p>
+            </form>
+          </div>
+          <div class="card" id="dashboard-panel">
+            <h3>User Dashboard</h3>
+            <div id="dash-guest">
+              <p class="muted">You are browsing as Guest. Sign in or create a Free account to sync your plan and daily usage quota.</p>
+            </div>
+            <div id="dash-user" class="hidden">
+              <p><strong>Account:</strong> <span id="dash-email"></span></p>
+              <p><strong>Plan:</strong> <span id="dash-plan"></span></p>
+              <p><strong>Advanced Daily Usage:</strong> <span id="dash-usage"></span></p>
+              <p><strong>Payment Gateway Status:</strong> <span id="dash-gw">Pending Owner Approval (Disabled)</span></p>
+              <button type="button" id="logout-btn" class="btn btn-outline">Sign Out</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section">
+      <div class="container">
+        <h2>Frequently Asked Questions</h2>
+        <div class="grid-2">
+          <article class="card">
+            <h3>Is core malware scanning free?</h3>
+            <p>Yes. Core App Integrity, File/APK, Folder scanning, Quarantine, and threat alerts are unlimited on the Free plan.</p>
+          </article>
+          <article class="card">
+            <h3>Can I browse the app without an account?</h3>
+            <p>Yes. Choose <strong>Skip / Continue as Guest</strong> after the splash screen to browse the dashboard and plans; protected tools require login.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="support" class="section section-alt">
+      <div class="container grid-2">
+        <div class="card">
+          <h2>Support &amp; Contact</h2>
+          <p>For security disclosures, account recovery, or enterprise inquiries, open an issue on our official repository:</p>
+          <p><a href="https://github.com/blackintelpvtltd-spec/BI-Antivirus" target="_blank" rel="noopener">github.com/blackintelpvtltd-spec/BI-Antivirus</a></p>
+        </div>
+        <div class="card" id="policies">
+          <h2>Legal &amp; Policies</h2>
+          <details open>
+            <summary>Privacy Policy</summary>
+            <p class="small muted">BI Antivirus hashes passwords with PBKDF2-HMAC-SHA256 and OTPs with salted SHA-256. No secrets or raw passwords are logged or sold.</p>
+          </details>
+          <details>
+            <summary>Terms of Service</summary>
+            <p class="small muted">Free plan includes unlimited core antivirus scanning and 5 daily UTC runs of eligible advanced tools. Paid plans remain inactive until commercial launch.</p>
+          </details>
+          <details>
+            <summary>Refund Policy</summary>
+            <p class="small muted">No real charges are active yet. Once commercial billing launches, full and partial refunds will be processed via the original payment gateway.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>BI Antivirus — Black Intel Security</p>
+    </div>
+  </footer>
+  <script src="/app.js"></script>
+</body>
+</html>
