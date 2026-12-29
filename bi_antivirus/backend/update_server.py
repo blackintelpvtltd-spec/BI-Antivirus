@@ -893,15 +893,30 @@ class CentralUpdateHTTPSServer:
                             currency=data.get("currency", "INR"),
                             client_platform=data.get("client_platform", "android"),
                         )
-                        code = 200 if ok else (403 if "rbi/fema" in res.get("error", "").lower() else 400)
+                        code = 200 if ok else (403 if (res.get("payments_enabled") is False or "rbi/fema" in res.get("error", "").lower()) else 400)
                         self._send_json(code, res)
+                    elif path == "/api/v1/payments/link":
+                        if not backend_ref.subscriptions.is_live_payments_enabled():
+                            self._send_json(403, {"error": "Payment links are disabled pending owner approval.", "payments_enabled": False})
+                        else:
+                            ok, res = backend_ref.subscriptions.create_payment_order(
+                                session_token=self._bearer_token(),
+                                plan_id=data.get("plan_id", ""),
+                                payment_method=data.get("method", "UPI"),
+                                gateway=data.get("gateway", "razorpay"),
+                                payment_type="ONE_TIME",
+                                currency=data.get("currency", "INR"),
+                                client_platform=data.get("client_platform", "web"),
+                            )
+                            self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/payments/razorpay/order":
                         ok, res = backend_ref.subscriptions.create_razorpay_order(
                             session_token=self._bearer_token(),
                             plan_id=data.get("plan_id", ""),
-                            method=data.get("method", "upi"),
+                            payment_method=data.get("method", "upi"),
                         )
-                        self._send_json(200 if ok else 400, res)
+                        code = 200 if ok else (403 if res.get("payments_enabled") is False else 400)
+                        self._send_json(code, res)
                     elif path == "/api/v1/payments/razorpay/verify":
                         ok, res = backend_ref.subscriptions.verify_razorpay_checkout(
                             session_token=self._bearer_token(),

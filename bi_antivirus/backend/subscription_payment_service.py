@@ -375,6 +375,12 @@ class SubscriptionPaymentService:
         payment_method: str = "UPI",
         now_ts: Optional[float] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
+        if not self.is_live_payments_enabled():
+            return False, {
+                "error": "Payments are currently disabled pending owner approval.",
+                "payments_enabled": False,
+                "autopay_enabled": False,
+            }
         now = now_ts if now_ts is not None else time.time()
         method = (payment_method or "").strip().upper()
         if method not in SUPPORTED_PAYMENT_METHODS:
@@ -444,6 +450,12 @@ class SubscriptionPaymentService:
         now_ts: Optional[float] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         """Unified multi-platform (Android/Web/iOS) payment order router (Primary: Razorpay, Backup: Cashfree)."""
+        if not self.is_live_payments_enabled():
+            return False, {
+                "error": "Payments are currently disabled pending owner approval.",
+                "payments_enabled": False,
+                "autopay_enabled": False,
+            }
         clean_currency = (currency or "INR").strip().upper()
         if clean_currency != "INR" and not self.is_international_approved():
             return False, {"error": "International payments require gateway approval and RBI/FEMA compliance."}
@@ -579,7 +591,15 @@ class SubscriptionPaymentService:
 
         return self._activate_paid_order(order_id=order_id, payment_id=payment_id, expected_email=prof["email"], now=now)
 
-    def _activate_paid_order(self, order_id: str, payment_id: str, expected_email: Optional[str], now: float) -> Tuple[bool, Dict[str, Any]]:
+    def _activate_paid_order(
+        self,
+        order_id: str,
+        payment_id: str,
+        expected_email: Optional[str],
+        now: float,
+        expected_amount_paise: Optional[int] = None,
+        expected_currency: Optional[str] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
         plans = {p["plan_id"]: p for p in self.get_configurable_plans()}
         with self.db._lock, self.db._connect() as conn:
             pay = conn.execute("SELECT * FROM payments WHERE order_id = ?", (order_id,)).fetchone()
@@ -587,6 +607,12 @@ class SubscriptionPaymentService:
                 return False, {"error": "Order not found."}
             if expected_email and pay["email"] != expected_email:
                 return False, {"error": "Order does not belong to current account."}
+            if int(pay["amount_paise"] or 0) <= 0:
+                return False, {"error": "Invalid order amount."}
+            if expected_amount_paise is not None and int(expected_amount_paise) != int(pay["amount_paise"]):
+                return False, {"error": "Payment amount mismatch."}
+            if expected_currency is not None and str(expected_currency).upper() != str(pay["currency"]).upper():
+                return False, {"error": "Payment currency mismatch."}
             if pay["status"] == "PAID":
                 # Idempotent: prevent duplicate Premium activation
                 return True, {"status": "ACTIVE", "tier": "PREMIUM", "duplicate_ignored": True}
@@ -649,7 +675,16 @@ class SubscriptionPaymentService:
             conn.commit()
 
         if event_type == "payment.captured" and order_id:
-            return self._activate_paid_order(order_id=order_id, payment_id=payment_id, expected_email=None, now=now)
+            ent_amt = entity.get("amount")
+            ent_cur = entity.get("currency")
+            return self._activate_paid_order(
+                order_id=order_id,
+                payment_id=payment_id,
+                expected_email=None,
+                now=now,
+                expected_amount_paise=int(ent_amt) if ent_amt is not None else None,
+                expected_currency=str(ent_cur) if ent_cur is not None else None,
+            )
         elif event_type == "payment.failed" and order_id:
             with self.db._lock, self.db._connect() as conn:
                 pay = conn.execute("SELECT * FROM payments WHERE order_id = ?", (order_id,)).fetchone()
@@ -665,12 +700,25 @@ class SubscriptionPaymentService:
                     conn.commit()
             return True, {"handled": "payment.failed", "order_id": order_id, "status": "PAST_DUE"}
         elif event_type in ("refund.processed", "payment.dispute.lost") and (payment_id or order_id):
+            refund_amt_raw = entity.get("amount_refunded") if entity.get("amount_refunded") is not None else entity.get("amount")
             with self.db._lock, self.db._connect() as conn:
                 pay = conn.execute(
                     "SELECT * FROM payments WHERE payment_id = ? OR order_id = ?",
                     (payment_id, order_id),
                 ).fetchone()
                 if pay:
+                    is_partial = (
+                        event_type == "refund.processed"
+                        and refund_amt_raw is not None
+                        and 0 < int(refund_amt_raw) < int(pay["amount_paise"])
+                    )
+                    if is_partial:
+                        conn.execute("UPDATE payments SET status = 'PARTIALLY_REFUNDED', updated_at = ? WHERE id = ?", (now, pay["id"]))
+                        self._log_sub_event(
+                            conn, pay["user_id"], pay["email"], "PARTIAL_REFUND", "ACTIVE", f"payment={payment_id} amount={refund_amt_raw}", now
+                        )
+                        conn.commit()
+                        return True, {"handled": event_type, "partial_refund": True, "refund_amount_paise": int(refund_amt_raw)}
                     conn.execute("UPDATE payments SET status = 'REFUNDED', updated_at = ? WHERE id = ?", (now, pay["id"]))
                     conn.execute(
                         "UPDATE subscriptions SET plan_id = 'free_standard', tier = 'FREE', status = 'EXPIRED', expires_at = 0 WHERE user_id = ?",

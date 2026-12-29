@@ -456,17 +456,21 @@ class AccountAndSubscriptionTests(unittest.TestCase):
 
         ok_ord_blocked, ord_blocked = sub_svc.create_razorpay_order(tok, "premium_monthly", "upi", now_ts=t0 + 12)
         self.assertFalse(ok_ord_blocked)
-        self.assertIn("inactive", ord_blocked["error"].lower())
+        self.assertIn("disabled", ord_blocked["error"].lower())
+        with patch.dict("os.environ", {"BI_PAYMENTS_LIVE_ENABLED": "1"}):
+            ok_inact, err_inact = sub_svc.create_razorpay_order(tok, "premium_monthly", "upi", now_ts=t0 + 13)
+            self.assertFalse(ok_inact)
+            self.assertIn("inactive", err_inact["error"].lower())
 
         # 2. Admin configures & confirms plan pricing
         cfg_res = sub_svc.admin_configure_plan("premium_monthly", "BI Premium Monthly", 9900, "monthly", active=True, pricing_confirmed=True, admin_username="secadmin")
         self.assertTrue(cfg_res["active"])
 
-        # 3. Create Razorpay order (mock Razorpay HTTP API)
+        # 3. Create Razorpay order (mock Razorpay HTTP API with BI_PAYMENTS_LIVE_ENABLED=1)
         mock_resp = MagicMock()
         mock_resp.read.return_value = json.dumps({"id": "order_test_001", "amount": 9900, "currency": "INR"}).encode("utf-8")
         mock_resp.__enter__.return_value = mock_resp
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch.dict("os.environ", {"BI_PAYMENTS_LIVE_ENABLED": "1"}), patch("urllib.request.urlopen", return_value=mock_resp):
             ok_ord, ord_res = sub_svc.create_razorpay_order(tok, "premium_monthly", "upi", now_ts=t0 + 20)
         self.assertTrue(ok_ord)
         self.assertEqual("order_test_001", ord_res["order_id"])
@@ -818,15 +822,16 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         sub_svc.admin_configure_plan("premium_yearly", "BI Premium Yearly", 59900, "YEARLY", active=True, pricing_confirmed=True, admin_username="secadmin")
 
         # 1. International currency blocked without RBI/FEMA approval
-        ok_usd, err_usd = sub_svc.create_payment_order(tok, "premium_yearly", "CARD", gateway="cashfree", currency="USD", client_platform="web", now_ts=t0 + 10)
-        self.assertFalse(ok_usd)
-        self.assertIn("rbi/fema", err_usd["error"].lower())
+        with patch.dict("os.environ", {"BI_PAYMENTS_LIVE_ENABLED": "1"}):
+            ok_usd, err_usd = sub_svc.create_payment_order(tok, "premium_yearly", "CARD", gateway="cashfree", currency="USD", client_platform="web", now_ts=t0 + 10)
+            self.assertFalse(ok_usd)
+            self.assertIn("rbi/fema", err_usd["error"].lower())
 
         # 2. Backup Cashfree order with NETBANKING on web channel
         mock_resp = MagicMock()
         mock_resp.read.return_value = json.dumps({"payment_session_id": "session_cf_001"}).encode("utf-8")
         mock_resp.__enter__.return_value = mock_resp
-        with patch("urllib.request.urlopen", return_value=mock_resp):
+        with patch.dict("os.environ", {"BI_PAYMENTS_LIVE_ENABLED": "1"}), patch("urllib.request.urlopen", return_value=mock_resp):
             ok_ord, ord_res = sub_svc.create_payment_order(tok, "premium_yearly", "NETBANKING", gateway="cashfree", currency="INR", client_platform="web", now_ts=t0 + 15)
         self.assertTrue(ok_ord)
         self.assertEqual("cashfree", ord_res["gateway"])
@@ -853,6 +858,51 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertTrue(ok_inv)
         self.assertEqual(59900, inv["amount_paise"])
         self.assertEqual("PAID", inv["status"])
+
+    def test_payments_disabled_by_default_blocks_all_gateways_without_network(self):
+        import json
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "pay_disabled_srv")
+        srv.backend.accounts.email_adapter = self.mock_email
+        port = srv.start()
+        try:
+            srv.backend.accounts.register("nopay@example.com", "StrongPass123!", "NoPay")
+            otp = self.mock_email.sent_messages[-1]["otp_code"]
+            _, ver = srv.backend.accounts.verify_otp("nopay@example.com", otp, purpose="verify_email")
+            tok = ver["session_token"]
+
+            with patch.dict("os.environ", {"BI_PAYMENTS_LIVE_ENABLED": "0"}), patch("urllib.request.urlopen", wraps=urllib.request.urlopen) as m_open:
+                # Service-level checks
+                ok_rzp, res_rzp = srv.backend.subscriptions.create_razorpay_order(tok, "premium_monthly", "UPI")
+                self.assertFalse(ok_rzp)
+                self.assertFalse(res_rzp["payments_enabled"])
+
+                ok_cf, res_cf = srv.backend.subscriptions.create_payment_order(tok, "premium_yearly", "NETBANKING", gateway="cashfree")
+                self.assertFalse(ok_cf)
+                self.assertFalse(res_cf["payments_enabled"])
+
+                # HTTP route checks (must return 403 and make zero gateway calls)
+                for path, body in (
+                    ("/api/v1/payments/order", {"plan_id": "premium_monthly", "gateway": "razorpay"}),
+                    ("/api/v1/payments/order", {"plan_id": "premium_yearly", "gateway": "cashfree"}),
+                    ("/api/v1/payments/razorpay/order", {"plan_id": "premium_monthly"}),
+                    ("/api/v1/payments/link", {"plan_id": "premium_monthly"}),
+                ):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(403, err.exception.code)
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":
