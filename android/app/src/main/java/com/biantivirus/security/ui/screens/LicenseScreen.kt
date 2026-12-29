@@ -26,6 +26,7 @@ import com.biantivirus.security.core.LicenseStatusSummary
 import com.biantivirus.security.core.PaymentHistoryItem
 import com.biantivirus.security.core.SubscriptionPlanInfo
 import com.biantivirus.security.core.SubscriptionStateResult
+import com.biantivirus.security.core.UsageLimitStatus
 import com.biantivirus.security.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -49,18 +50,20 @@ fun LicenseScreen(
     val acctMgr = remember(context, accountManager) { accountManager ?: AccountManager(context) }
 
     var subState by remember { mutableStateOf(SubscriptionStateResult(false)) }
+    var usageState by remember { mutableStateOf<UsageLimitStatus?>(null) }
     var plans by remember { mutableStateOf<List<SubscriptionPlanInfo>>(emptyList()) }
     var history by remember { mutableStateOf<List<PaymentHistoryItem>>(emptyList()) }
-    var selectedMethod by remember { mutableStateOf("upi") }
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             val (_, p) = acctMgr.fetchSubscriptionPlans()
             val s = acctMgr.fetchSubscriptionState()
+            val u = acctMgr.fetchUsageStatus()
             val h = acctMgr.fetchPaymentHistory()
             plans = p
             subState = s
+            usageState = u
             history = h.items
         }
     }
@@ -367,22 +370,33 @@ fun LicenseScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = selectedMethod == "upi",
-                            onClick = { selectedMethod = "upi" },
-                            label = { Text("UPI", fontSize = 12.sp) }
+                    usageState?.takeIf { it.success && !it.unlimited }?.let { u ->
+                        val hrs = u.resetInSeconds / 3600
+                        val mins = (u.resetInSeconds % 3600) / 60
+                        Text(
+                            text = "Advanced Feature Daily Usage: ${u.usedToday} / ${u.dailyLimit} (Resets in ${hrs}h ${mins}m UTC)",
+                            color = if (u.limitReached) StatusThreat else TextSecondary,
+                            fontSize = 11.sp
                         )
-                        FilterChip(
-                            selected = selectedMethod == "card",
-                            onClick = { selectedMethod = "card" },
-                            label = { Text("Card", fontSize = 12.sp) }
-                        )
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
+
+                    Text(
+                        text = "Payment Integration: Pending (Gateway Not Connected Yet — No Charges)",
+                        color = GoldAccent,
+                        fontSize = 11.sp
+                    )
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    plans.filter { it.tier == "PREMIUM" }.forEach { plan ->
+                    val displayPlans = plans.filter { it.tier == "PREMIUM" }.ifEmpty {
+                        listOf(
+                            SubscriptionPlanInfo("premium_monthly_proposed", "BI Antivirus Premium (Monthly)", "PREMIUM", active = false, pricingConfirmed = false, priceDisplay = "₹99/month", billingPeriod = "MONTHLY"),
+                            SubscriptionPlanInfo("premium_yearly_proposed", "BI Antivirus Premium (Yearly)", "PREMIUM", active = false, pricingConfirmed = false, priceDisplay = "₹599/year", billingPeriod = "YEARLY")
+                        )
+                    }
+
+                    displayPlans.forEach { plan ->
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(
                             modifier = Modifier
@@ -396,29 +410,20 @@ fun LicenseScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(plan.name, color = TextPrimary, fontSize = 13.sp)
                                 Text(
-                                    text = plan.priceDisplay ?: "Pricing pending owner confirmation",
-                                    color = if (plan.pricingConfirmed) GoldAccent else TextSecondary,
-                                    fontSize = 11.sp
+                                    text = plan.priceDisplay ?: "Proposed pricing pending",
+                                    color = GoldAccent,
+                                    fontSize = 12.sp
                                 )
                             }
                             Button(
                                 onClick = {
-                                    scope.launch {
-                                        val order = withContext(Dispatchers.IO) {
-                                            acctMgr.createRazorpayOrder(plan.planId, selectedMethod)
-                                        }
-                                        statusMessage = if (order.success) {
-                                            "Razorpay order ${order.orderId} ready (${order.currency} ${order.amountPaise / 100.0})."
-                                        } else {
-                                            order.message
-                                        }
-                                    }
+                                    statusMessage = "Payment gateway is pending setup by owner. No charge was made."
                                 },
-                                enabled = plan.active && plan.pricingConfirmed,
+                                enabled = false,
                                 colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                                 shape = RoundedCornerShape(8.dp)
                             ) {
-                                Text(if (plan.active && plan.pricingConfirmed) "Subscribe" else "Pending", fontSize = 12.sp)
+                                Text("Pending", fontSize = 12.sp)
                             }
                         }
                     }

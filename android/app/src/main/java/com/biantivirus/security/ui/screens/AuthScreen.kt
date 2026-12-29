@@ -33,9 +33,12 @@ fun AuthScreen(
     accountManager: AccountManager,
     accountState: AccountUiState,
     onStateChanged: () -> Unit,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    initialMode: String = "LOGIN",
+    promptReason: String? = null,
+    onSkipAsGuest: (() -> Unit)? = null
 ) {
-    var mode by remember { mutableStateOf("LOGIN") } // LOGIN, REGISTER, OTP, RESET
+    var mode by remember(initialMode) { mutableStateOf(initialMode) } // LOGIN, REGISTER, OTP, RESET
     var emailInput by remember { mutableStateOf(accountState.email ?: "") }
     var displayNameInput by remember { mutableStateOf(accountState.displayName) }
     var passwordInput by remember { mutableStateOf("") }
@@ -77,6 +80,20 @@ fun AuthScreen(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+
+            if (!promptReason.isNullOrBlank() && !accountState.isSignedIn) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BgCard)
+                        .border(1.dp, GoldAccent, RoundedCornerShape(10.dp))
+                        .padding(12.dp)
+                ) {
+                    Text(promptReason, color = GoldAccent, fontSize = 12.sp)
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             if (accountState.isSignedIn) {
                 Box(
@@ -308,6 +325,19 @@ fun AuthScreen(
                                 )
                             }
                         }
+                    }
+                }
+
+                if (onSkipAsGuest != null) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    OutlinedButton(
+                        enabled = !isBusy,
+                        onClick = onSkipAsGuest,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = GoldAccent),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Skip / Continue as Guest", color = GoldAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

@@ -26,7 +26,7 @@ android {
 
         val configuredAccountUrl = (project.findProperty("BI_ACCOUNT_API_URL") as? String
             ?: System.getenv("BI_ACCOUNT_API_URL")
-            ?: "").trim().replace("\"", "")
+            ?: "https://bi-antivirus.onrender.com").trim().replace("\"", "")
         buildConfigField("String", "BI_ACCOUNT_API_URL", "\"$configuredAccountUrl\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

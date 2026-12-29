@@ -81,6 +81,43 @@ class MainActivity : FragmentActivity() {
     private val appLockManager by lazy { com.biantivirus.security.core.AppLockManager(this) }
     private val accountManager by lazy { com.biantivirus.security.core.AccountManager(this) }
     private var accountUiState by mutableStateOf<com.biantivirus.security.core.AccountUiState?>(null)
+    private var isFirstLaunchAuthPending by mutableStateOf(false)
+    private var authInitialMode by mutableStateOf("LOGIN")
+    private var authPromptReason by mutableStateOf<String?>(null)
+    private var pendingProtectedAction: (() -> Unit)? = null
+    private var pendingFeatureLabel by mutableStateOf<String?>(null)
+    private var showGuestAuthPrompt by mutableStateOf(false)
+    private var dailyLimitStatus by mutableStateOf<com.biantivirus.security.core.UsageLimitStatus?>(null)
+
+    private fun requireProtectedFeature(
+        featureLabel: String,
+        consumesFreeQuota: Boolean,
+        featureId: String,
+        action: () -> Unit
+    ) {
+        if (!accountManager.isSignedIn()) {
+            pendingProtectedAction = action
+            pendingFeatureLabel = featureLabel
+            showGuestAuthPrompt = true
+            return
+        }
+        if (!consumesFreeQuota) {
+            action()
+            return
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val usage = accountManager.consumeAdvancedFeature(featureId)
+            withContext(Dispatchers.Main) {
+                if (usage.allowed) {
+                    action()
+                } else if (usage.limitReached) {
+                    dailyLimitStatus = usage
+                } else {
+                    Toast.makeText(this@MainActivity, usage.message.ifBlank { "Authentication required." }, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
     private val packageInstallMonitor by lazy {
         com.biantivirus.security.core.PackageInstallMonitor(
             context = this,
@@ -397,7 +434,10 @@ class MainActivity : FragmentActivity() {
                     CurrentScreen.SPLASH -> com.biantivirus.security.ui.screens.SplashScreen(
                         animationsEnabled = uiAnimationsEnabled,
                         onContinue = {
-                            currentScreen = CurrentScreen.ONBOARDING
+                            isFirstLaunchAuthPending = true
+                            authInitialMode = "LOGIN"
+                            authPromptReason = null
+                            currentScreen = CurrentScreen.AUTH
                         }
                     )
 
@@ -421,27 +461,43 @@ class MainActivity : FragmentActivity() {
                         scoreReport = securityScoreReport,
                         licenseSummary = licenseSummary,
                         onScanAllAppsClick = {
-                            navigateTo(CurrentScreen.SCANNER)
-                            startAppScan()
+                            requireProtectedFeature("Core App Security Scan", consumesFreeQuota = false, featureId = "core_app_scan") {
+                                navigateTo(CurrentScreen.SCANNER)
+                                startAppScan()
+                            }
                         },
-                        onScanDocumentClick = { openDocumentLauncher.launch(arrayOf("*/*")) },
-                        onScanDirectoryClick = { openDocumentTreeLauncher.launch(null) },
+                        onScanDocumentClick = {
+                            requireProtectedFeature("File & APK Malware Scan", consumesFreeQuota = false, featureId = "core_file_scan") {
+                                openDocumentLauncher.launch(arrayOf("*/*"))
+                            }
+                        },
+                        onScanDirectoryClick = {
+                            requireProtectedFeature("Folder Security Scan", consumesFreeQuota = false, featureId = "core_folder_scan") {
+                                openDocumentTreeLauncher.launch(null)
+                            }
+                        },
                         onAuditPostureClick = {
                             currentPosture = postureAuditor.auditPosture()
                             refreshSecurityScore()
                             navigateTo(CurrentScreen.POSTURE)
                         },
                         onPrivacyClick = {
-                            navigateTo(CurrentScreen.PRIVACY)
-                            runPrivacyAudit()
+                            requireProtectedFeature("Privacy Exposure Audit", consumesFreeQuota = true, featureId = "privacy_audit") {
+                                navigateTo(CurrentScreen.PRIVACY)
+                                runPrivacyAudit()
+                            }
                         },
                         onOEMShieldClick = {
-                            oemStatus = app.oemBackgroundManager.getBackgroundStatus()
-                            navigateTo(CurrentScreen.OEM_SHIELD)
+                            requireProtectedFeature("OEM Background Shield", consumesFreeQuota = true, featureId = "oem_shield") {
+                                oemStatus = app.oemBackgroundManager.getBackgroundStatus()
+                                navigateTo(CurrentScreen.OEM_SHIELD)
+                            }
                         },
                         onQuarantineClick = {
-                            quarantineRecords = app.quarantineManager.getActiveQuarantinedItems()
-                            navigateTo(CurrentScreen.QUARANTINE)
+                            requireProtectedFeature("Quarantine Vault", consumesFreeQuota = false, featureId = "core_quarantine") {
+                                quarantineRecords = app.quarantineManager.getActiveQuarantinedItems()
+                                navigateTo(CurrentScreen.QUARANTINE)
+                            }
                         },
                         onHistoryClick = { navigateTo(CurrentScreen.HISTORY) },
                         onLicenseClick = {
@@ -449,15 +505,37 @@ class MainActivity : FragmentActivity() {
                             navigateTo(CurrentScreen.LICENSE)
                         },
                         onSettingsClick = { navigateTo(CurrentScreen.SETTINGS) },
-                        onWebShieldClick = { navigateTo(CurrentScreen.WEB_SHIELD) },
-                        onRocketBoostClick = { navigateTo(CurrentScreen.ROCKET_BOOST) },
-                        onPerformanceCenterClick = { navigateTo(CurrentScreen.PERFORMANCE_CENTER) },
-                        onQrScannerClick = { navigateTo(CurrentScreen.QR_SCANNER) },
-                        onWifiSecurityClick = { navigateTo(CurrentScreen.WIFI_SECURITY) },
+                        onWebShieldClick = {
+                            requireProtectedFeature("Web & Link Shield", consumesFreeQuota = true, featureId = "web_shield") {
+                                navigateTo(CurrentScreen.WEB_SHIELD)
+                            }
+                        },
+                        onRocketBoostClick = {
+                            requireProtectedFeature("Rocket Boost Optimizer", consumesFreeQuota = true, featureId = "rocket_boost") {
+                                navigateTo(CurrentScreen.ROCKET_BOOST)
+                            }
+                        },
+                        onPerformanceCenterClick = {
+                            requireProtectedFeature("Performance Center", consumesFreeQuota = true, featureId = "performance_center") {
+                                navigateTo(CurrentScreen.PERFORMANCE_CENTER)
+                            }
+                        },
+                        onQrScannerClick = {
+                            requireProtectedFeature("QR Threat Scanner", consumesFreeQuota = true, featureId = "qr_scanner") {
+                                navigateTo(CurrentScreen.QR_SCANNER)
+                            }
+                        },
+                        onWifiSecurityClick = {
+                            requireProtectedFeature("Wi-Fi Security Audit", consumesFreeQuota = true, featureId = "wifi_security") {
+                                navigateTo(CurrentScreen.WIFI_SECURITY)
+                            }
+                        },
                         accountState = accountUiState,
                         lastScanSummary = if (appScanResults.isEmpty()) "No app scan yet" else "${appScanResults.size} apps (${appScanResults.count { it.verdict != com.biantivirus.security.model.ScanVerdict.CLEAN }} flagged)",
                         intelStatusLabel = intelVersion.ifBlank { "Offline + Signed Sync" },
                         onAccountClick = {
+                            authInitialMode = "LOGIN"
+                            authPromptReason = null
                             accountUiState = accountManager.getUiState(licenseSummary)
                             navigateTo(CurrentScreen.AUTH)
                         }
@@ -466,8 +544,41 @@ class MainActivity : FragmentActivity() {
                     CurrentScreen.AUTH -> com.biantivirus.security.ui.screens.AuthScreen(
                         accountManager = accountManager,
                         accountState = accountUiState ?: accountManager.getUiState(licenseSummary),
-                        onStateChanged = { accountUiState = accountManager.getUiState(licenseSummary) },
-                        onBackClick = { navigateBack() }
+                        initialMode = authInitialMode,
+                        promptReason = authPromptReason,
+                        onSkipAsGuest = if (!accountManager.isSignedIn()) {
+                            {
+                                app.preferencesManager.isFirstRunCompleted = true
+                                isFirstLaunchAuthPending = false
+                                authPromptReason = null
+                                pendingProtectedAction = null
+                                navigationStack.clear()
+                                currentScreen = CurrentScreen.DASHBOARD
+                            }
+                        } else null,
+                        onStateChanged = {
+                            accountUiState = accountManager.getUiState(licenseSummary)
+                            if (accountManager.isSignedIn()) {
+                                app.preferencesManager.isFirstRunCompleted = true
+                                isFirstLaunchAuthPending = false
+                                authPromptReason = null
+                                val deferred = pendingProtectedAction
+                                pendingProtectedAction = null
+                                navigationStack.clear()
+                                currentScreen = CurrentScreen.DASHBOARD
+                                deferred?.invoke()
+                            }
+                        },
+                        onBackClick = {
+                            if (isFirstLaunchAuthPending) {
+                                app.preferencesManager.isFirstRunCompleted = true
+                                isFirstLaunchAuthPending = false
+                                navigationStack.clear()
+                                currentScreen = CurrentScreen.DASHBOARD
+                            } else {
+                                navigateBack()
+                            }
+                        }
                     )
 
                     CurrentScreen.SCANNER -> ScannerScreen(
@@ -798,6 +909,98 @@ class MainActivity : FragmentActivity() {
                         onBackClick = { navigateBack() }
                     )
                 }
+                }
+
+                // Guest Mode: Login / Sign Up Required Dialog
+                if (showGuestAuthPrompt) {
+                    val feat = pendingFeatureLabel ?: "this feature"
+                    AlertDialog(
+                        onDismissRequest = {
+                            showGuestAuthPrompt = false
+                            pendingProtectedAction = null
+                        },
+                        containerColor = com.biantivirus.security.ui.theme.BgCard,
+                        titleContentColor = com.biantivirus.security.ui.theme.GoldAccent,
+                        textContentColor = com.biantivirus.security.ui.theme.TextPrimary,
+                        title = { Text("Login Required") },
+                        text = {
+                            Text("Sign in or create a free BI Antivirus account to use $feat. Core browsing and plan details remain available in Guest Mode.")
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showGuestAuthPrompt = false
+                                    authInitialMode = "LOGIN"
+                                    authPromptReason = "Login required to continue to $feat."
+                                    navigateTo(CurrentScreen.AUTH)
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = com.biantivirus.security.ui.theme.GoldAccent,
+                                    contentColor = com.biantivirus.security.ui.theme.BgDarkest
+                                )
+                            ) {
+                                Text("Log In")
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.foundation.layout.Row {
+                                TextButton(onClick = {
+                                    showGuestAuthPrompt = false
+                                    authInitialMode = "REGISTER"
+                                    authPromptReason = "Create a free account to unlock $feat."
+                                    navigateTo(CurrentScreen.AUTH)
+                                }) {
+                                    Text("Sign Up", color = com.biantivirus.security.ui.theme.GoldAccent)
+                                }
+                                TextButton(onClick = {
+                                    showGuestAuthPrompt = false
+                                    pendingProtectedAction = null
+                                }) {
+                                    Text("Browse", color = com.biantivirus.security.ui.theme.TextSecondary)
+                                }
+                            }
+                        }
+                    )
+                }
+
+                // Free Daily Limit Reached -> Premium Upgrade Prompt
+                dailyLimitStatus?.let { lim ->
+                    val hrs = lim.resetInSeconds / 3600
+                    val mins = (lim.resetInSeconds % 3600) / 60
+                    AlertDialog(
+                        onDismissRequest = { dailyLimitStatus = null },
+                        containerColor = com.biantivirus.security.ui.theme.BgCard,
+                        titleContentColor = com.biantivirus.security.ui.theme.GoldAccent,
+                        textContentColor = com.biantivirus.security.ui.theme.TextPrimary,
+                        title = { Text("Daily Free Limit Reached") },
+                        text = {
+                            Text(
+                                "You have used ${lim.usedToday}/${lim.dailyLimit} advanced feature runs today. " +
+                                    "Next reset in ${hrs}h ${mins}m (UTC).\n\n" +
+                                    "Core antivirus scanning & threat alerts remain unlimited.\n\n" +
+                                    "Proposed Premium Plans:\n• Monthly: ₹99/month\n• Yearly: ₹599/year\n(Payment gateway pending owner activation)"
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    dailyLimitStatus = null
+                                    navigateTo(CurrentScreen.LICENSE)
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = com.biantivirus.security.ui.theme.GoldAccent,
+                                    contentColor = com.biantivirus.security.ui.theme.BgDarkest
+                                )
+                            ) {
+                                Text("View Premium Plans")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { dailyLimitStatus = null }) {
+                                Text("Return to Browsing", color = com.biantivirus.security.ui.theme.TextSecondary)
+                            }
+                        }
+                    )
                 }
 
                 // FT-08: Explicit Consent Dialog before Forensic Export

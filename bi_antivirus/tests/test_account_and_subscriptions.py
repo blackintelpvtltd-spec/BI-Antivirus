@@ -422,15 +422,15 @@ class AccountAndSubscriptionTests(unittest.TestCase):
             conn.close()
 
         migrated_db = AccountDatabase(v2_db_path)
-        self.assertEqual(3, migrated_db.SCHEMA_VERSION)
+        self.assertEqual(4, migrated_db.SCHEMA_VERSION)
         with migrated_db._connect() as mconn:
             ver = mconn.execute("SELECT MAX(version) FROM schema_meta").fetchone()[0]
-            self.assertEqual(3, ver)
+            self.assertEqual(4, ver)
             u = mconn.execute("SELECT email, account_status FROM users WHERE email = 'legacy@example.com'").fetchone()
             self.assertIsNotNone(u)
             self.assertEqual("ACTIVE", u["account_status"])
             tables = {r[0] for r in mconn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            for expected in ("payments", "webhook_events", "subscription_events", "admin_plan_configs"):
+            for expected in ("payments", "webhook_events", "subscription_events", "admin_plan_configs", "daily_feature_usage"):
                 self.assertIn(expected, tables)
 
     def test_subscription_6_states_razorpay_checkout_webhooks_and_cancel(self):
@@ -661,6 +661,88 @@ class AccountAndSubscriptionTests(unittest.TestCase):
             self.assertEqual("autologin@example.com", prof["email"])
         finally:
             srv.stop()
+
+    def test_free_daily_limit_atomic_concurrency_utc_reset_and_guest_rejection(self):
+        import concurrent.futures
+        import json
+        import urllib.error
+        import urllib.request
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "limit_srv")
+        srv.backend.accounts.email_adapter = self.mock_email
+        port = srv.start()
+        try:
+            # 1. Guest (unauthenticated) rejected with 401 on usage endpoints
+            for path, method in (("/api/v1/usage/status", "GET"), ("/api/v1/usage/consume", "POST")):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=(b'{"feature_id":"privacy_audit"}' if method == "POST" else None),
+                    headers={"Content-Type": "application/json"},
+                    method=method,
+                )
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(401, err.exception.code)
+
+            # 2. Register + verify OTP -> auto-login session_token
+            srv.backend.accounts.register("freeuser@example.com", "StrongPass123!", "Free User")
+            otp = self.mock_email.sent_messages[-1]["otp_code"]
+            ok_v, ver = srv.backend.accounts.verify_otp("freeuser@example.com", otp, purpose="verify_email")
+            self.assertTrue(ok_v)
+            tok = ver["session_token"]
+
+            # 3. Concurrent requests cannot bypass the 5/day limit
+            def hit_once(_):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v1/usage/consume",
+                    data=b'{"feature_id":"privacy_audit"}',
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status
+                except urllib.error.HTTPError as e:
+                    return e.code
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                codes = list(pool.map(hit_once, range(8)))
+            self.assertEqual(5, codes.count(200))
+            self.assertEqual(3, codes.count(429))
+
+            # 4. Next UTC day resets usage to 0/5
+            import time
+            tomorrow = time.time() + 86400
+            ok_next, next_st = srv.backend.accounts.get_usage_status(tok, now_ts=tomorrow)
+            self.assertTrue(ok_next)
+            self.assertEqual(0, next_st["used_today"])
+            self.assertEqual(5, next_st["remaining"])
+        finally:
+            srv.stop()
+
+    def test_resend_error_body_extraction_and_user_agent(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+
+        resend = ResendEmailAdapter(api_key="re_secret_123", from_email="onboarding@resend.dev")
+        err_body = io.BytesIO(b'{"message":"You can only send testing emails to your own email address."}')
+        http_403 = urllib.error.HTTPError("https://api.resend.com/emails", 403, "Forbidden", {}, err_body)
+
+        captured_headers = {}
+
+        def fake_urlopen(req, timeout=10):
+            captured_headers.update(dict(req.header_items()))
+            raise http_403
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            ok, msg = resend.send_otp_email("other@example.com", "123456", "verify_email")
+        self.assertFalse(ok)
+        self.assertIn("User-agent", captured_headers)
+        self.assertIn("HTTP 403", msg)
+        self.assertIn("testing emails", msg.lower())
+        self.assertNotIn("re_secret_123", msg)
 
 
 if __name__ == "__main__":

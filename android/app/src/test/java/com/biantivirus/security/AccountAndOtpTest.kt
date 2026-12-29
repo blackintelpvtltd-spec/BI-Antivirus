@@ -14,7 +14,7 @@ class AccountAndOtpTest {
     @Test
     fun `register auto activates Free Plan, enforces 60s cooldown, 5min expiry, and 5 attempts`() {
         var now = 1_700_000_000_000L
-        val mgr = AccountManager(context = null, timeProvider = { now })
+        val mgr = AccountManager(context = null, timeProvider = { now }, backendUrlOverride = "")
 
         val reg = mgr.register("alice@example.com", "StrongPass123!", "Alice")
         assertTrue(reg.success)
@@ -52,7 +52,7 @@ class AccountAndOtpTest {
     @Test
     fun `expired OTP and 5 failed OTP attempts are rejected`() {
         var now = 1_700_001_000_000L
-        val mgr = AccountManager(context = null, timeProvider = { now })
+        val mgr = AccountManager(context = null, timeProvider = { now }, backendUrlOverride = "")
         val reg = mgr.register("bob@example.com", "StrongPass123!")
         val otp1 = reg.qaTestOtp!!
 
@@ -78,7 +78,7 @@ class AccountAndOtpTest {
     @Test
     fun `password reset via OTP updates password and clears session`() {
         var now = 1_700_002_000_000L
-        val mgr = AccountManager(context = null, timeProvider = { now })
+        val mgr = AccountManager(context = null, timeProvider = { now }, backendUrlOverride = "")
         val reg = mgr.register("carol@example.com", "OldPass123!")
         assertTrue(mgr.verifyOtp("carol@example.com", reg.qaTestOtp!!, "verify_email").success)
         assertTrue(mgr.login("carol@example.com", "OldPass123!").success)
@@ -95,7 +95,7 @@ class AccountAndOtpTest {
 
     @Test
     fun `backend URL validation rejects plaintext non-local HTTP`() {
-        val mgr = AccountManager(context = null)
+        val mgr = AccountManager(context = null, backendUrlOverride = "")
         assertFalse(mgr.setBackendBaseUrl("http://example.com"))
         assertTrue(mgr.setBackendBaseUrl("https://api.blackintel.example"))
         assertEquals("https://api.blackintel.example", mgr.getBackendBaseUrl())
@@ -148,7 +148,7 @@ class AccountAndOtpTest {
         worker.start()
 
         try {
-            val mgr = AccountManager(context = null)
+            val mgr = AccountManager(context = null, backendUrlOverride = "")
             assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
             val (healthy, healthMsg) = mgr.checkBackendHealth()
             assertTrue(healthy)
@@ -221,7 +221,7 @@ class AccountAndOtpTest {
         serverThread.start()
 
         try {
-            val mgr = AccountManager(context = null)
+            val mgr = AccountManager(context = null, backendUrlOverride = "")
             assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
             assertTrue(mgr.login("sub@example.com", "StrongPass123!").success)
 
@@ -248,6 +248,81 @@ class AccountAndOtpTest {
 
             val can = mgr.cancelSubscription()
             assertTrue(can.success)
+        } finally {
+            running.set(false)
+            try { server.close() } catch (_: Throwable) {}
+        }
+    }
+
+    @Test
+    fun usageStatusAndDailyLimitEnforcementViaHttp() {
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        var calls = 0
+        val serverThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    val reader = sock.getInputStream().bufferedReader()
+                    val reqLine = reader.readLine() ?: ""
+                    var contentLen = 0
+                    while (true) {
+                        val h = reader.readLine() ?: break
+                        if (h.isEmpty()) break
+                        if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLen = h.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) {
+                        val buf = CharArray(contentLen)
+                        reader.read(buf, 0, contentLen)
+                    }
+                    val (code, body) = when {
+                        reqLine.contains("/api/v1/auth/otp/verify") -> 200 to """{"verified":true,"session_token":"tok_auto_1","user":{"email":"u@example.com","display_name":"User"},"subscription":{"tier":"FREE"}}"""
+                        reqLine.contains("/api/v1/usage/status") -> 200 to """{"allowed":true,"unlimited":false,"tier":"FREE","used_today":1,"daily_limit":5,"remaining":4,"limit_reached":false,"reset_in_seconds":3600}"""
+                        reqLine.contains("/api/v1/usage/consume") -> {
+                            calls++
+                            if (calls == 1) {
+                                200 to """{"allowed":true,"unlimited":false,"tier":"FREE","used_today":5,"daily_limit":5,"remaining":0,"limit_reached":false,"reset_in_seconds":3600}"""
+                            } else {
+                                429 to """{"error":"Daily Free limit reached (5/5).","allowed":false,"unlimited":false,"tier":"FREE","used_today":5,"daily_limit":5,"remaining":0,"limit_reached":true,"reset_in_seconds":3600}"""
+                            }
+                        }
+                        else -> 404 to """{"error":"not found"}"""
+                    }
+                    val resp = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val mgr = AccountManager(context = null, backendUrlOverride = "")
+            assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
+            assertFalse(mgr.isSignedIn())
+
+            val ver = mgr.verifyOtp("u@example.com", "123456", "verify_email")
+            assertTrue(ver.success)
+            assertTrue(mgr.isSignedIn())
+
+            val st = mgr.fetchUsageStatus()
+            assertTrue(st.success)
+            assertEquals(1, st.usedToday)
+            assertEquals(5, st.dailyLimit)
+
+            val c1 = mgr.consumeAdvancedFeature("privacy_audit")
+            assertTrue(c1.allowed)
+            assertFalse(c1.limitReached)
+
+            val c2 = mgr.consumeAdvancedFeature("privacy_audit")
+            assertFalse(c2.allowed)
+            assertTrue(c2.limitReached)
         } finally {
             running.set(false)
             try { server.close() } catch (_: Throwable) {}

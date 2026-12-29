@@ -87,6 +87,19 @@ data class PaymentHistoryResult(
     val message: String = ""
 )
 
+data class UsageLimitStatus(
+    val success: Boolean,
+    val allowed: Boolean = false,
+    val unlimited: Boolean = false,
+    val tier: String = "FREE",
+    val usedToday: Int = 0,
+    val dailyLimit: Int = 5,
+    val remaining: Int = 5,
+    val limitReached: Boolean = false,
+    val resetInSeconds: Int = 0,
+    val message: String = ""
+)
+
 /**
  * Phase D & F: Secure Account, 6-digit Email OTP, Session, and Subscription Entitlement Manager.
  * - Passwords hashed with PBKDF2-HMAC-SHA256 (200,000 iterations + per-user random salt).
@@ -95,7 +108,8 @@ data class PaymentHistoryResult(
  */
 class AccountManager(
     context: Context? = null,
-    private val timeProvider: () -> Long = { System.currentTimeMillis() }
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    private val backendUrlOverride: String? = null
 ) {
     private val prefs: SharedPreferences? =
         context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -173,6 +187,7 @@ class AccountManager(
     fun getBackendBaseUrl(): String {
         val stored = getStr(KEY_BACKEND_URL, "").trim()
         if (stored.isNotEmpty()) return stored
+        if (backendUrlOverride != null) return backendUrlOverride.trim().trimEnd('/')
         return try {
             com.biantivirus.security.BuildConfig.BI_ACCOUNT_API_URL.trim().trimEnd('/')
         } catch (_: Throwable) {
@@ -715,6 +730,50 @@ class AccountManager(
             )
         }
         return PaymentHistoryResult(true, items)
+    }
+
+    fun fetchUsageStatus(): UsageLimitStatus {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return UsageLimitStatus(false, allowed = false, message = "Sign in required to check daily usage.")
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/usage/status", bearerToken = tok)
+        if (code !in 200..299) {
+            return UsageLimitStatus(false, allowed = false, message = json.optString("error", "Unable to fetch usage status."))
+        }
+        return UsageLimitStatus(
+            success = true,
+            allowed = json.optBoolean("allowed", false),
+            unlimited = json.optBoolean("unlimited", false),
+            tier = json.optString("tier", "FREE"),
+            usedToday = json.optInt("used_today", 0),
+            dailyLimit = json.optInt("daily_limit", 5),
+            remaining = json.optInt("remaining", 0),
+            limitReached = json.optBoolean("limit_reached", false),
+            resetInSeconds = json.optInt("reset_in_seconds", 0)
+        )
+    }
+
+    fun consumeAdvancedFeature(featureId: String): UsageLimitStatus {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return UsageLimitStatus(false, allowed = false, message = "Sign in required to use this feature.")
+        }
+        val body = JSONObject().put("feature_id", featureId)
+        val (code, json) = httpJsonRequest("POST", "/api/v1/usage/consume", body, bearerToken = tok)
+        val limitReached = json.optBoolean("limit_reached", code == 429)
+        return UsageLimitStatus(
+            success = code in 200..299,
+            allowed = (code in 200..299) && json.optBoolean("allowed", true),
+            unlimited = json.optBoolean("unlimited", false),
+            tier = json.optString("tier", "FREE"),
+            usedToday = json.optInt("used_today", 0),
+            dailyLimit = json.optInt("daily_limit", 5),
+            remaining = json.optInt("remaining", 0),
+            limitReached = limitReached,
+            resetInSeconds = json.optInt("reset_in_seconds", 0),
+            message = json.optString("error", "")
+        )
     }
 
     private fun randomHex(byteCount: Int): String {

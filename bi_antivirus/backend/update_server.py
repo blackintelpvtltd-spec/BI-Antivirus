@@ -720,6 +720,9 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/payments/history":
                         ok, res = backend_ref.subscriptions.get_user_payment_history(self._bearer_token())
                         self._send_json(200 if ok else 401, {"payments": res} if ok else {"error": "Authentication required."})
+                    elif path == "/api/v1/usage/status":
+                        ok, res = backend_ref.accounts.get_usage_status(self._bearer_token())
+                        self._send_json(200 if ok else 401, res)
                     elif path == "/api/v1/admin/users":
                         backend_ref._require_admin(self._bearer_token())
                         self._send_json(200, {"users": backend_ref.subscriptions.admin_list_users()})
@@ -830,6 +833,13 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/subscriptions/cancel":
                         ok, res = backend_ref.subscriptions.cancel_user_subscription(self._bearer_token())
                         self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/usage/consume":
+                        ok, res = backend_ref.accounts.consume_feature_usage(
+                            session_token=self._bearer_token(),
+                            feature_id=data.get("feature_id", "advanced_feature"),
+                        )
+                        code = 200 if ok else (429 if res.get("limit_reached") else 401)
+                        self._send_json(code, res)
                     elif path == "/api/v1/payments/razorpay/order":
                         ok, res = backend_ref.subscriptions.create_razorpay_order(
                             session_token=self._bearer_token(),

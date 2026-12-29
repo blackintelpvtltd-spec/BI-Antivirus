@@ -107,6 +107,7 @@ class ResendEmailAdapter(EmailProviderAdapter):
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": "BIAntivirus-Backend/2.8.0 (+https://bi-antivirus.onrender.com)",
             },
             method="POST",
         )
@@ -120,10 +121,18 @@ class ResendEmailAdapter(EmailProviderAdapter):
                         return False, f"Email provider rejected request (HTTP {resp.status})."
                     last_err = f"Email provider temporary error (HTTP {resp.status})."
             except urllib.error.HTTPError as exc:
-                logger.warning("Resend HTTP error: %s", exc.code)
+                detail = ""
+                try:
+                    raw_err = exc.read().decode("utf-8", errors="ignore")
+                    parsed_err = json.loads(raw_err) if raw_err.strip().startswith("{") else {}
+                    detail = str(parsed_err.get("message") or parsed_err.get("error") or "").strip()[:180]
+                except Exception:
+                    detail = ""
+                logger.warning("Resend HTTP error %s%s", exc.code, f": {detail}" if detail else "")
+                suffix = f" ({detail})" if detail else ""
                 if exc.code < 500 and exc.code != 429:
-                    return False, f"Email provider rejected request (HTTP {exc.code})."
-                last_err = f"Email provider temporary error (HTTP {exc.code})."
+                    return False, f"Email provider rejected request (HTTP {exc.code}){suffix}."
+                last_err = f"Email provider temporary error (HTTP {exc.code}){suffix}."
             except (TimeoutError, urllib.error.URLError) as exc:
                 logger.warning("Resend network/timeout error (attempt %d): %s", attempt + 1, type(exc).__name__)
                 last_err = "Email provider timeout or network error. Please try again later."
@@ -229,7 +238,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -364,6 +373,20 @@ class AccountDatabase:
                         active INTEGER NOT NULL DEFAULT 0,
                         pricing_confirmed INTEGER NOT NULL DEFAULT 0,
                         updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (3,))
+            if current < 4:
+                # Non-destructive v3 -> v4 migration: atomic server-side daily Free usage tracking (UTC date)
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS daily_feature_usage (
+                        user_id INTEGER NOT NULL,
+                        usage_date_utc TEXT NOT NULL,
+                        used_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (user_id, usage_date_utc)
                     );
                     """
                 )
@@ -960,3 +983,147 @@ class AccountService:
             "status": profile["subscription_status"],
             "pricing_configured": False,
         }
+
+    @staticmethod
+    def _utc_day_and_reset(now_ts: float) -> Tuple[str, int]:
+        from datetime import datetime, timedelta, timezone
+
+        dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        day_str = dt.strftime("%Y-%m-%d")
+        next_midnight = datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc) + timedelta(days=1)
+        reset_secs = max(1, int((next_midnight - dt).total_seconds()))
+        return day_str, reset_secs
+
+    @staticmethod
+    def get_configured_free_daily_limit() -> int:
+        try:
+            return max(1, int(os.environ.get("BI_FREE_DAILY_LIMIT", "5")))
+        except ValueError:
+            return 5
+
+    def get_usage_status(
+        self,
+        session_token: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Return server-authoritative daily advanced-feature usage for the authenticated user."""
+        now = now_ts if now_ts is not None else time.time()
+        profile = self.get_profile(session_token, now_ts=now)
+        if not profile:
+            return False, {"error": "Authentication required."}
+
+        limit = self.get_configured_free_daily_limit()
+        day_str, reset_secs = self._utc_day_and_reset(now)
+        if profile["tier"] == "PREMIUM":
+            return True, {
+                "allowed": True,
+                "unlimited": True,
+                "tier": "PREMIUM",
+                "daily_limit": -1,
+                "used_today": 0,
+                "remaining": -1,
+                "limit_reached": False,
+                "usage_date_utc": day_str,
+                "reset_in_seconds": reset_secs,
+            }
+
+        with self.db._lock, self.db._connect() as conn:
+            u = conn.execute("SELECT id FROM users WHERE email = ?", (profile["email"],)).fetchone()
+            if not u:
+                return False, {"error": "Account not found."}
+            row = conn.execute(
+                "SELECT used_count FROM daily_feature_usage WHERE user_id = ? AND usage_date_utc = ?",
+                (u["id"], day_str),
+            ).fetchone()
+            used = int(row["used_count"]) if row else 0
+            remaining = max(0, limit - used)
+            return True, {
+                "allowed": remaining > 0,
+                "unlimited": False,
+                "tier": "FREE",
+                "daily_limit": limit,
+                "used_today": used,
+                "remaining": remaining,
+                "limit_reached": remaining <= 0,
+                "usage_date_utc": day_str,
+                "reset_in_seconds": reset_secs,
+            }
+
+    def consume_feature_usage(
+        self,
+        session_token: str,
+        feature_id: str = "advanced_feature",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Atomically enforce and increment the per-account daily Free limit (never blocks core AV)."""
+        now = now_ts if now_ts is not None else time.time()
+        profile = self.get_profile(session_token, now_ts=now)
+        if not profile:
+            return False, {"error": "Authentication required."}
+
+        limit = self.get_configured_free_daily_limit()
+        day_str, reset_secs = self._utc_day_and_reset(now)
+        if profile["tier"] == "PREMIUM":
+            return True, {
+                "allowed": True,
+                "unlimited": True,
+                "tier": "PREMIUM",
+                "feature_id": feature_id,
+                "daily_limit": -1,
+                "used_today": 0,
+                "remaining": -1,
+                "limit_reached": False,
+                "usage_date_utc": day_str,
+                "reset_in_seconds": reset_secs,
+            }
+
+        with self.db._lock, self.db._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            u = conn.execute("SELECT id FROM users WHERE email = ?", (profile["email"],)).fetchone()
+            if not u:
+                conn.rollback()
+                return False, {"error": "Account not found."}
+            row = conn.execute(
+                "SELECT used_count FROM daily_feature_usage WHERE user_id = ? AND usage_date_utc = ?",
+                (u["id"], day_str),
+            ).fetchone()
+            used = int(row["used_count"]) if row else 0
+            if used >= limit:
+                conn.rollback()
+                return False, {
+                    "error": f"Daily Free limit reached ({used}/{limit} advanced uses today). Upgrade to Premium for unlimited access.",
+                    "allowed": False,
+                    "unlimited": False,
+                    "tier": "FREE",
+                    "feature_id": feature_id,
+                    "daily_limit": limit,
+                    "used_today": used,
+                    "remaining": 0,
+                    "limit_reached": True,
+                    "usage_date_utc": day_str,
+                    "reset_in_seconds": reset_secs,
+                }
+            new_used = used + 1
+            conn.execute(
+                """
+                INSERT INTO daily_feature_usage(user_id, usage_date_utc, used_count, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, usage_date_utc)
+                DO UPDATE SET used_count = excluded.used_count, updated_at = excluded.updated_at
+                """,
+                (u["id"], day_str, new_used, now),
+            )
+            self._audit(conn, profile["email"], "FREE_USAGE_CONSUMED", f"feature={feature_id} used={new_used}/{limit} date={day_str}", now)
+            conn.commit()
+            return True, {
+                "allowed": True,
+                "unlimited": False,
+                "tier": "FREE",
+                "feature_id": feature_id,
+                "daily_limit": limit,
+                "used_today": new_used,
+                "remaining": max(0, limit - new_used),
+                "limit_reached": False,
+                "usage_date_utc": day_str,
+                "reset_in_seconds": reset_secs,
+            }

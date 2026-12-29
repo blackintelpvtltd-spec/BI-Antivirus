@@ -165,30 +165,42 @@ class SubscriptionPaymentService:
                     )
                 return plans
 
-        # Default unconfirmed placeholders (never charge or activate until owner confirms)
+        # Default proposed plans (payment gateway pending/not connected; inactive until owner finalizes payments)
+        monthly_paise = int(os.environ.get("BI_PROPOSED_MONTHLY_PAISE", "9900"))
+        yearly_paise = int(os.environ.get("BI_PROPOSED_YEARLY_PAISE", "59900"))
         plans.extend(
             [
                 {
                     "plan_id": "premium_monthly_proposed",
-                    "name": "BI Antivirus Premium (Monthly - Proposed)",
+                    "name": "BI Antivirus Premium (Monthly)",
                     "tier": "PREMIUM",
                     "active": False,
                     "pricing_confirmed": False,
-                    "price_paise": None,
-                    "price_display": None,
+                    "payment_gateway_status": "PENDING_NOT_CONNECTED",
+                    "price_paise": monthly_paise,
+                    "price_display": f"₹{monthly_paise // 100}/month",
                     "billing_period": "MONTHLY",
-                    "benefits": ["Advanced Protection & Unlimited Scans (Awaiting Owner Pricing Confirmation)"],
+                    "benefits": [
+                        "Unlimited Advanced Security Features & Deep Scans",
+                        "Ad-Free Experience & Priority Threat Intelligence",
+                        "Payment Gateway Pending Owner Activation",
+                    ],
                 },
                 {
                     "plan_id": "premium_yearly_proposed",
-                    "name": "BI Antivirus Premium (Yearly - Proposed)",
+                    "name": "BI Antivirus Premium (Yearly)",
                     "tier": "PREMIUM",
                     "active": False,
                     "pricing_confirmed": False,
-                    "price_paise": None,
-                    "price_display": None,
+                    "payment_gateway_status": "PENDING_NOT_CONNECTED",
+                    "price_paise": yearly_paise,
+                    "price_display": f"₹{yearly_paise // 100}/year",
                     "billing_period": "YEARLY",
-                    "benefits": ["Advanced Protection & Unlimited Scans (Awaiting Owner Pricing Confirmation)"],
+                    "benefits": [
+                        "Unlimited Advanced Security Features & Deep Scans",
+                        "Ad-Free Experience & Priority Threat Intelligence",
+                        "Payment Gateway Pending Owner Activation",
+                    ],
                 },
             ]
         )
