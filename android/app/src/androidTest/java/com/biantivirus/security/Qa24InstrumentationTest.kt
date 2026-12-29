@@ -137,7 +137,9 @@ class Qa24InstrumentationTest {
         val t0 = System.currentTimeMillis()
         val coldResults = engine.scanAllApps(includeSystemApps = false, quickScanMode = true)
         val coldMs = System.currentTimeMillis() - t0
-        val cachedAfterCold = db.getAllCachedAppScans()
+        val cachedCount = db.readableDatabase.rawQuery("SELECT COUNT(*) FROM app_scan_cache", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
 
         val t1 = System.currentTimeMillis()
         val warm1 = engine.scanAllApps(includeSystemApps = false, quickScanMode = true)
@@ -149,10 +151,10 @@ class Qa24InstrumentationTest {
         val bestWarmMs = minOf(warm1Ms, warm2Ms)
 
         assertTrue(coldResults.isNotEmpty())
-        assertTrue("Expected Room scan cache to be populated after cold scan", cachedAfterCold.isNotEmpty())
+        assertTrue("Expected Room scan cache to be populated after cold scan", cachedCount > 0)
         assertEquals(coldResults.size, warm1.size)
         assertEquals(coldResults.size, warm2.size)
-        android.util.Log.i("QA24_PERF", "Scanned=${coldResults.size} | Cached=${cachedAfterCold.size} | ColdMs=$coldMs | Warm1Ms=$warm1Ms | Warm2Ms=$warm2Ms")
+        android.util.Log.i("QA24_PERF", "Scanned=${coldResults.size} | Cached=$cachedCount | ColdMs=$coldMs | Warm1Ms=$warm1Ms | Warm2Ms=$warm2Ms")
         assertTrue("Expected best warm scan ($bestWarmMs ms) <= cold scan ($coldMs ms) + 1500ms", bestWarmMs <= coldMs + 1500L)
     }
 
