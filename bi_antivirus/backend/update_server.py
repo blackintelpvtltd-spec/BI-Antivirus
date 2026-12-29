@@ -683,11 +683,27 @@ class CentralUpdateHTTPSServer:
                     return auth_hdr[7:].strip()
                 return ""
 
+            def _client_ip(self) -> str:
+                xff = self.headers.get("X-Forwarded-For", "").strip()
+                if xff:
+                    return xff.split(",")[0].strip()
+                return str(self.client_address[0]) if self.client_address else ""
+
             def do_GET(self) -> None:
                 path = urlparse(self.path).path
                 try:
                     if path == "/api/v1/health":
                         forwarded_https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
+                        schema_ready = False
+                        schema_ver = 0
+                        try:
+                            with backend_ref.accounts.db._connect() as conn:
+                                r = conn.execute("SELECT MAX(version) AS v FROM schema_meta").fetchone()
+                                schema_ver = int(r["v"]) if r and r["v"] is not None else 0
+                                schema_ready = schema_ver >= backend_ref.accounts.db.SCHEMA_VERSION
+                        except Exception:
+                            schema_ready = False
+                        persistent_flag = os.environ.get("BI_STORAGE_PERSISTENT", "").strip() == "1"
                         self._send_json(
                             200,
                             {
@@ -695,11 +711,20 @@ class CentralUpdateHTTPSServer:
                                 "tls": bool(srv_use_tls or forwarded_https),
                                 "proxy_tls": not srv_use_tls,
                                 "service": "BI-Central-Update",
-                                "accounts_db": "ok",
+                                "accounts_db": "ok" if schema_ready else "degraded",
+                                "schema_version": schema_ver,
+                                "schema_ready": schema_ready,
+                                "storage_persistence": "persistent" if persistent_flag else "ephemeral_testing",
                                 "email_mode": backend_ref.accounts.email_adapter.mode_name,
-                                "production_ready": backend_ref.accounts.email_adapter.mode_name == "RESEND_LIVE",
+                                "production_ready": bool(schema_ready and backend_ref.accounts.email_adapter.mode_name == "RESEND_LIVE"),
                             },
                         )
+                    elif path == "/api/v1/auth/session":
+                        prof = backend_ref.accounts.get_profile(self._bearer_token())
+                        if not prof:
+                            self._send_json(401, {"valid": False, "error": "Authentication required."})
+                        else:
+                            self._send_json(200, {"valid": True, "profile": prof})
                     elif path == "/api/v1/admin/fleet":
                         res = backend_ref.get_fleet_update_status(self._bearer_token())
                         self._send_json(200, res)
@@ -796,6 +821,7 @@ class CentralUpdateHTTPSServer:
                         ok, res = backend_ref.accounts.send_otp(
                             email=data.get("email", ""),
                             purpose=data.get("purpose", "verify_email"),
+                            client_ip=self._client_ip(),
                         )
                         self._send_json(200 if ok else 429, res)
                     elif path == "/api/v1/auth/otp/verify":

@@ -447,6 +447,15 @@ class AccountService:
         return (email or "").strip().lower()
 
     @staticmethod
+    def _log_event(event: str, correlation_id: str, **fields: Any) -> None:
+        safe = {"event": event, "correlation_id": correlation_id}
+        for k, v in fields.items():
+            if any(s in k.lower() for s in ("otp", "token", "secret", "password", "key")):
+                continue
+            safe[k] = v
+        logger.info("BI_AUTH_EVENT %s", json.dumps(safe, sort_keys=True))
+
+    @staticmethod
     def _hash_password(password: str, salt_hex: str) -> str:
         return hashlib.pbkdf2_hmac(
             "sha256",
@@ -589,20 +598,33 @@ class AccountService:
         email: str,
         purpose: str = "verify_email",
         now_ts: Optional[float] = None,
+        client_ip: str = "",
     ) -> Tuple[bool, Dict[str, Any]]:
         clean_email = self._normalize_email(email)
+        corr_id = secrets.token_hex(6)
+        self._log_event("otp_request_received", corr_id, purpose=purpose)
         if purpose not in ("verify_email", "password_reset"):
-            return False, {"error": "Invalid OTP purpose."}
+            return False, {"error": "Invalid OTP purpose.", "correlation_id": corr_id}
         now = now_ts if now_ts is not None else time.time()
 
         with self.db._lock, self.db._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if client_ip and not self._check_rate_limit(conn, f"otp_ip:{client_ip}", max_hits=30, window_sec=3600, now=now):
+                conn.rollback()
+                return False, {"error": "Too many verification requests from this network. Please try again later.", "correlation_id": corr_id}
+
             user = conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone()
             if not user:
+                conn.rollback()
                 # Generic response to prevent email enumeration
-                return True, {"message": "If an account exists for this email, a 6-digit verification code has been issued."}
+                return True, {
+                    "message": "If an account exists for this email, a 6-digit verification code has been issued.",
+                    "correlation_id": corr_id,
+                }
 
             if not self._check_rate_limit(conn, f"otp_hour:{clean_email}", max_hits=10, window_sec=3600, now=now):
-                return False, {"error": "Too many verification code requests. Please wait before trying again."}
+                conn.rollback()
+                return False, {"error": "Too many verification code requests. Please wait before trying again.", "correlation_id": corr_id}
 
             latest = conn.execute(
                 "SELECT created_at FROM email_otps WHERE email = ? AND purpose = ? ORDER BY id DESC LIMIT 1",
@@ -610,7 +632,8 @@ class AccountService:
             ).fetchone()
             if latest and (now - float(latest["created_at"])) < OTP_RESEND_COOLDOWN_SECONDS:
                 wait_sec = int(OTP_RESEND_COOLDOWN_SECONDS - (now - float(latest["created_at"]))) + 1
-                return False, {"error": f"Please wait {wait_sec}s before requesting a new code.", "cooldown_seconds": wait_sec}
+                conn.rollback()
+                return False, {"error": f"Please wait {wait_sec}s before requesting a new code.", "cooldown_seconds": wait_sec, "correlation_id": corr_id}
 
             # Invalidate any older unconsumed OTPs for the same email & purpose
             conn.execute(
@@ -620,18 +643,28 @@ class AccountService:
             otp_code = f"{secrets.randbelow(1_000_000):06d}"
             otp_salt = secrets.token_hex(16)
             otp_hash = self._hash_otp(otp_code, otp_salt, clean_email, purpose)
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO email_otps(email, purpose, otp_hash, otp_salt, attempts, max_attempts, expires_at, created_at, consumed)
                 VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0)
                 """,
                 (clean_email, purpose, otp_hash, otp_salt, OTP_MAX_ATTEMPTS, now + OTP_EXPIRY_SECONDS, now),
             )
-            self._audit(conn, clean_email, "OTP_ISSUED", f"purpose={purpose} mode={self.email_adapter.mode_name}", now)
+            challenge_id = f"ch_{cur.lastrowid}"
+            self._audit(conn, clean_email, "OTP_ISSUED", f"purpose={purpose} challenge={challenge_id} mode={self.email_adapter.mode_name}", now)
             conn.commit()
+            self._log_event("otp_challenge_created", corr_id, challenge_id=challenge_id, purpose=purpose)
 
+        self._log_event("otp_delivery_attempted", corr_id, challenge_id=challenge_id, mode=self.email_adapter.mode_name)
         sent, msg = self.email_adapter.send_otp_email(clean_email, otp_code, purpose)
+        if sent:
+            self._log_event("otp_provider_accepted", corr_id, challenge_id=challenge_id, mode=self.email_adapter.mode_name)
+        else:
+            self._log_event("otp_provider_rejected", corr_id, challenge_id=challenge_id, reason=msg[:120])
         payload: Dict[str, Any] = {
+            "success": sent,
+            "challenge_id": challenge_id,
+            "correlation_id": corr_id,
             "message": msg,
             "expires_in_seconds": OTP_EXPIRY_SECONDS,
             "cooldown_seconds": OTP_RESEND_COOLDOWN_SECONDS,
@@ -669,6 +702,7 @@ class AccountService:
             if now > float(row["expires_at"]):
                 conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
                 conn.commit()
+                self._log_event("otp_verification_expired", f"ch_{row['id']}", purpose=purpose)
                 return False, {"error": "Verification code expired (5-minute limit). Please request a new code."}
 
             attempts = int(row["attempts"])
@@ -676,6 +710,7 @@ class AccountService:
             if attempts >= max_attempts:
                 conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
                 conn.commit()
+                self._log_event("otp_verification_failed", f"ch_{row['id']}", reason="max_attempts")
                 return False, {"error": "Maximum verification attempts exceeded. Please request a new code."}
 
             expected = self._hash_otp(clean_otp, row["otp_salt"], clean_email, purpose)
@@ -688,6 +723,7 @@ class AccountService:
                 )
                 self._audit(conn, clean_email, "OTP_FAILED", f"purpose={purpose} attempt={new_attempts}", now)
                 conn.commit()
+                self._log_event("otp_verification_failed", f"ch_{row['id']}", attempt=new_attempts)
                 rem = max(0, max_attempts - new_attempts)
                 if rem == 0:
                     return False, {"error": "Maximum verification attempts exceeded. Please request a new code."}
@@ -706,6 +742,7 @@ class AccountService:
                         (tok_hash, user["id"], now + SESSION_TTL_SECONDS, now),
                     )
                     sub = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (user["id"],)).fetchone()
+                    self._log_event("session_created", f"ch_{row['id']}", source="otp_verify")
                     resp.update(
                         {
                             "session_token": raw_token,
@@ -724,6 +761,7 @@ class AccountService:
                     )
             self._audit(conn, clean_email, "OTP_VERIFIED", f"purpose={purpose}", now)
             conn.commit()
+            self._log_event("otp_verification_succeeded", f"ch_{row['id']}", purpose=purpose)
             return True, resp
 
     def login(

@@ -184,6 +184,33 @@ class AccountManager(
 
     fun isSignedIn(): Boolean = getBool(KEY_SIGNED_IN, false)
 
+    fun validateSession(): Boolean {
+        if (!getBool(KEY_SIGNED_IN, false)) return false
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank()) return true
+        if (tok.isBlank()) {
+            putBool(KEY_SIGNED_IN, false)
+            return false
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/auth/session", bearerToken = tok)
+        if (code in 200..299 && json.optBoolean("valid", true)) {
+            val prof = json.optJSONObject("profile")
+            if (prof != null) {
+                putStr(KEY_PLAN_TIER, prof.optString("tier", Edition.FREE.name))
+                putBool(KEY_EMAIL_VERIFIED, prof.optBoolean("email_verified", true))
+            }
+            return true
+        }
+        if (code == 401 || code == 403) {
+            putStr(KEY_REMOTE_SESSION_TOKEN, "")
+            putStr(KEY_SESSION_HASH, "")
+            putBool(KEY_SIGNED_IN, false)
+            return false
+        }
+        // Network offline: keep existing token for offline resilience without granting unverified privilege
+        return true
+    }
+
     fun getBackendBaseUrl(): String {
         val stored = getStr(KEY_BACKEND_URL, "").trim()
         if (stored.isNotEmpty()) return stored

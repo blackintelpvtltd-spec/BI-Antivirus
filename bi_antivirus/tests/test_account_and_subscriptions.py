@@ -744,6 +744,52 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertIn("testing emails", msg.lower())
         self.assertNotIn("re_secret_123", msg)
 
+    def test_auth_session_endpoint_and_otp_challenge_observability(self):
+        import json
+        import urllib.error
+        import urllib.request
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "sess_srv")
+        srv.backend.accounts.email_adapter = self.mock_email
+        port = srv.start()
+        try:
+            # 1. Health reports schema_version=4, schema_ready=True, storage_persistence
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/health", timeout=5) as r:
+                h = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(4, h["schema_version"])
+            self.assertTrue(h["schema_ready"])
+            self.assertEqual("ephemeral_testing", h["storage_persistence"])
+
+            # 2. /api/v1/auth/session returns 401 when unauthenticated
+            with self.assertRaises(urllib.error.HTTPError) as unauth:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/auth/session", timeout=5)
+            self.assertEqual(401, unauth.exception.code)
+
+            # 3. Register + verify OTP -> session_token -> /api/v1/auth/session returns 200 -> logout -> 401
+            srv.backend.accounts.register("sess@example.com", "StrongPass123!", "Sess User")
+            otp = self.mock_email.sent_messages[-1]["otp_code"]
+            ok_v, ver = srv.backend.accounts.verify_otp("sess@example.com", otp, purpose="verify_email")
+            self.assertTrue(ok_v)
+            tok = ver["session_token"]
+
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/auth/session",
+                headers={"Authorization": f"Bearer {tok}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as r_ok:
+                sess_json = json.loads(r_ok.read().decode("utf-8"))
+            self.assertTrue(sess_json["valid"])
+            self.assertEqual("sess@example.com", sess_json["profile"]["email"])
+
+            srv.backend.accounts.logout(tok)
+            with self.assertRaises(urllib.error.HTTPError) as rev_err:
+                urllib.request.urlopen(req_ok, timeout=5)
+            self.assertEqual(401, rev_err.exception.code)
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

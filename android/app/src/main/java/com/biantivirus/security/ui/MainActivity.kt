@@ -410,10 +410,9 @@ class MainActivity : FragmentActivity() {
         // Initial security health score calculation
         refreshSecurityScore()
 
-        // Show branded Splash -> 7-page Onboarding if first run not yet completed
-        if (!app.preferencesManager.isFirstRunCompleted) {
-            currentScreen = CurrentScreen.SPLASH
-        }
+        // SRS 3.1: Always show branded Splash Screen on cold launch (including upgrades from v2.8.0),
+        // then route unauthenticated users to Login / Sign Up / Skip as Guest.
+        currentScreen = CurrentScreen.SPLASH
 
         setContent {
             BIAntivirusTheme(
@@ -434,10 +433,28 @@ class MainActivity : FragmentActivity() {
                     CurrentScreen.SPLASH -> com.biantivirus.security.ui.screens.SplashScreen(
                         animationsEnabled = uiAnimationsEnabled,
                         onContinue = {
-                            isFirstLaunchAuthPending = true
-                            authInitialMode = "LOGIN"
-                            authPromptReason = null
-                            currentScreen = CurrentScreen.AUTH
+                            if (accountManager.isSignedIn()) {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val valid = accountManager.validateSession()
+                                    withContext(Dispatchers.Main) {
+                                        accountUiState = accountManager.getUiState(licenseSummary)
+                                        if (valid) {
+                                            navigationStack.clear()
+                                            currentScreen = CurrentScreen.DASHBOARD
+                                        } else {
+                                            isFirstLaunchAuthPending = true
+                                            authInitialMode = "LOGIN"
+                                            authPromptReason = "Your session expired. Please sign in or continue as Guest."
+                                            currentScreen = CurrentScreen.AUTH
+                                        }
+                                    }
+                                }
+                            } else {
+                                isFirstLaunchAuthPending = true
+                                authInitialMode = "LOGIN"
+                                authPromptReason = null
+                                currentScreen = CurrentScreen.AUTH
+                            }
                         }
                     )
 
@@ -668,7 +685,11 @@ class MainActivity : FragmentActivity() {
                             Toast.makeText(this, "Revoked local trust for ${threat.appName}.", Toast.LENGTH_SHORT).show()
                         },
                         onCheckRecentInstallsClick = { startRecentInstallsScan() },
-                        onExportAuditClick = { isJson -> pendingExportIsJson = isJson }
+                        onExportAuditClick = { isJson ->
+                            requireProtectedFeature("Forensic Audit Export", consumesFreeQuota = true, featureId = "forensic_export") {
+                                pendingExportIsJson = isJson
+                            }
+                        }
                     )
 
                     CurrentScreen.POSTURE -> {
@@ -886,7 +907,11 @@ class MainActivity : FragmentActivity() {
                         progressMessage = smartProgressMessage,
                         boostPreview = smartReport?.let { smartScanEngine.previewBoostPlan(it.issues) },
                         lastBoostResult = lastBoostResult,
-                        onStartSmartScan = { startSmartScan() },
+                        onStartSmartScan = {
+                            requireProtectedFeature("Smart Scan & Rocket Boost", consumesFreeQuota = true, featureId = "smart_scan") {
+                                startSmartScan()
+                            }
+                        },
                         onStopSmartScan = {
                             smartScanEngine.cancelScan()
                             isSmartScanning = false
@@ -924,7 +949,7 @@ class MainActivity : FragmentActivity() {
                         textContentColor = com.biantivirus.security.ui.theme.TextPrimary,
                         title = { Text("Login Required") },
                         text = {
-                            Text("Sign in or create a free BI Antivirus account to use $feat. Core browsing and plan details remain available in Guest Mode.")
+                            Text("Sign in or create your free BI Antivirus account to use this feature. ($feat)")
                         },
                         confirmButton = {
                             Button(
@@ -956,7 +981,7 @@ class MainActivity : FragmentActivity() {
                                     showGuestAuthPrompt = false
                                     pendingProtectedAction = null
                                 }) {
-                                    Text("Browse", color = com.biantivirus.security.ui.theme.TextSecondary)
+                                    Text("Continue Browsing", color = com.biantivirus.security.ui.theme.TextSecondary)
                                 }
                             }
                         }
@@ -1258,21 +1283,12 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun startAppScan() {
-        val (allowed, reason) = app.licenseManager.canPerformScan(isDeepScan = false)
-        if (!allowed) {
-            Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
-            licenseSummary = app.licenseManager.getStatusSummary()
-            currentScreen = CurrentScreen.LICENSE
-            return
-        }
-
+        // Core antivirus protection is ALWAYS unlimited for authenticated Free and Premium users.
         if (isAppScanning) return
         isAppScanning = true
         appScanState = com.biantivirus.security.core.AppScanState.RUNNING
         appScanResults = emptyList()
         appScanProgress = null
-        app.licenseManager.recordScanPerformed(isDeepScan = false)
-        licenseSummary = app.licenseManager.getStatusSummary()
 
         if (notificationGranted) {
             try {
@@ -1389,16 +1405,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun scanDocumentUri(uri: Uri) {
-        val (allowed, reason) = app.licenseManager.canPerformScan(isDeepScan = false)
-        if (!allowed) {
-            Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
-            licenseSummary = app.licenseManager.getStatusSummary()
-            currentScreen = CurrentScreen.LICENSE
-            return
-        }
-        app.licenseManager.recordScanPerformed(isDeepScan = false)
-        licenseSummary = app.licenseManager.getStatusSummary()
-
+        // Core file/APK malware scan is ALWAYS unlimited for authenticated users.
         isScanning = true
         lifecycleScope.launch(Dispatchers.IO) {
             var fileName = "document"
@@ -1442,16 +1449,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun scanDocumentTree(treeUri: Uri) {
-        val (allowed, reason) = app.licenseManager.canPerformScan(isDeepScan = false)
-        if (!allowed) {
-            Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
-            licenseSummary = app.licenseManager.getStatusSummary()
-            currentScreen = CurrentScreen.LICENSE
-            return
-        }
-        app.licenseManager.recordScanPerformed(isDeepScan = false)
-        licenseSummary = app.licenseManager.getStatusSummary()
-
+        // Core folder security scan is ALWAYS unlimited for authenticated users.
         isScanning = true
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -1638,20 +1636,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun startSmartScan() {
-        val (allowed, reason) = app.licenseManager.canPerformScan(isDeepScan = false)
-        if (!allowed) {
-            Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
-            licenseSummary = app.licenseManager.getStatusSummary()
-            currentScreen = CurrentScreen.LICENSE
-            return
-        }
         if (isSmartScanning) return
         isSmartScanning = true
         lastBoostResult = null
         smartProgressPercent = 0
         smartProgressMessage = "Starting user-initiated Smart Scan..."
-        app.licenseManager.recordScanPerformed(isDeepScan = false)
-        licenseSummary = app.licenseManager.getStatusSummary()
 
         lifecycleScope.launch(Dispatchers.IO) {
             val res = smartScanEngine.runSmartScan { pct, msg ->

@@ -21,8 +21,8 @@ android {
         applicationId = "com.biantivirus.security"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "2.8.0"
+        versionCode = 26
+        versionName = "2.8.1"
 
         val configuredAccountUrl = (project.findProperty("BI_ACCOUNT_API_URL") as? String
             ?: System.getenv("BI_ACCOUNT_API_URL")

@@ -328,4 +328,64 @@ class AccountAndOtpTest {
             try { server.close() } catch (_: Throwable) {}
         }
     }
+
+    @Test
+    fun validateSessionClearsStaleLocalSignInOn401() {
+        val server = java.net.ServerSocket(0)
+        val port = server.localPort
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        var allowSession = true
+        val serverThread = Thread {
+            while (running.get()) {
+                try {
+                    val sock = server.accept()
+                    val reader = sock.getInputStream().bufferedReader()
+                    val reqLine = reader.readLine() ?: ""
+                    var contentLen = 0
+                    while (true) {
+                        val h = reader.readLine() ?: break
+                        if (h.isEmpty()) break
+                        if (h.startsWith("Content-Length:", ignoreCase = true)) {
+                            contentLen = h.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) {
+                        val buf = CharArray(contentLen)
+                        reader.read(buf, 0, contentLen)
+                    }
+                    val (code, body) = when {
+                        reqLine.contains("/api/v1/auth/otp/verify") -> 200 to """{"verified":true,"session_token":"tok_val_1","user":{"email":"v@example.com"},"subscription":{"tier":"FREE"}}"""
+                        reqLine.contains("/api/v1/auth/session") -> if (allowSession) {
+                            200 to """{"valid":true,"profile":{"email":"v@example.com","tier":"FREE","email_verified":true}}"""
+                        } else {
+                            401 to """{"valid":false,"error":"Authentication required."}"""
+                        }
+                        else -> 404 to """{"error":"not found"}"""
+                    }
+                    val resp = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body"
+                    sock.getOutputStream().write(resp.toByteArray())
+                    sock.getOutputStream().flush()
+                    sock.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        try {
+            val mgr = AccountManager(context = null, backendUrlOverride = "")
+            assertTrue(mgr.setBackendBaseUrl("http://127.0.0.1:$port"))
+            assertTrue(mgr.verifyOtp("v@example.com", "123456", "verify_email").success)
+            assertTrue(mgr.isSignedIn())
+            assertTrue(mgr.validateSession())
+
+            allowSession = false
+            assertFalse(mgr.validateSession())
+            assertFalse(mgr.isSignedIn())
+        } finally {
+            running.set(false)
+            try { server.close() } catch (_: Throwable) {}
+        }
+    }
 }
