@@ -904,6 +904,112 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_db_adapter_postgres_sql_translation_backup_and_restart_persistence(self):
+        import json
+        from bi_antivirus.backend.db_adapter import export_sqlite_to_json_backup, translate_sql_for_postgres
+        from bi_antivirus.backend.production_server import create_production_server
+
+        # 1. PostgreSQL SQL translation checks
+        pg_create, ret1 = translate_sql_for_postgres("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT)")
+        self.assertIn("SERIAL PRIMARY KEY", pg_create)
+        self.assertFalse(ret1)
+
+        pg_upsert, _ = translate_sql_for_postgres(
+            "INSERT OR REPLACE INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        self.assertIn("ON CONFLICT (user_id) DO UPDATE SET", pg_upsert)
+        self.assertIn("%s", pg_upsert)
+
+        pg_ins, ret2 = translate_sql_for_postgres("INSERT INTO users(email) VALUES (?)")
+        self.assertTrue(ret2)
+        self.assertIn("RETURNING id", pg_ins)
+
+        pg_pragma, _ = translate_sql_for_postgres("PRAGMA table_info(users)")
+        self.assertIn("information_schema.columns", pg_pragma)
+
+        # 2. Restart persistence + non-destructive JSON backup
+        bdir = self.tmp_path / "persist_srv"
+        srv1 = create_production_server(host="127.0.0.1", port=0, backend_dir=bdir)
+        srv1.backend.accounts.email_adapter = self.mock_email
+        srv1.backend.accounts.register("persist@example.com", "StrongPass123!", "Persist User")
+        otp = self.mock_email.sent_messages[-1]["otp_code"]
+        _, ver = srv1.backend.accounts.verify_otp("persist@example.com", otp, purpose="verify_email")
+        srv1.backend.accounts.consume_feature_usage(ver["session_token"], "privacy_audit")
+        srv1.stop()
+
+        # Re-open fresh backend instance on same directory (simulating process restart)
+        srv2 = create_production_server(host="127.0.0.1", port=0, backend_dir=bdir)
+        ok_login, login2 = srv2.backend.accounts.login("persist@example.com", "StrongPass123!")
+        self.assertTrue(ok_login)
+        ok_u, u_st = srv2.backend.accounts.get_usage_status(login2["session_token"])
+        self.assertTrue(ok_u)
+        self.assertEqual(1, u_st["used_today"])
+        srv2.stop()
+
+        backup_file = export_sqlite_to_json_backup(bdir / "accounts.db", self.tmp_path / "backup.json")
+        dump = json.loads(backup_file.read_text(encoding="utf-8"))
+        self.assertEqual(1, len(dump["tables"]["users"]))
+        self.assertEqual("persist@example.com", dump["tables"]["users"][0]["email"])
+
+    def test_cashfree_checkout_verify_partial_refund_and_amount_tamper_rejection(self):
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from unittest.mock import MagicMock, patch
+        from bi_antivirus.backend.subscription_payment_service import CashfreeAdapter, RazorpayAdapter, SubscriptionPaymentService
+
+        cf = CashfreeAdapter(app_id="cf_id", secret_key="cf_sec", webhook_secret="cf_wh")
+        rzp = RazorpayAdapter(key_id="rzp_id", key_secret="rzp_sec", webhook_secret="rzp_wh")
+        sub_svc = SubscriptionPaymentService(self.svc, razorpay=rzp, cashfree=cf)
+
+        t0 = 1_700_030_000.0
+        self.svc.register("refund@example.com", "StrongPass123!", now_ts=t0)
+        self.svc.verify_otp("refund@example.com", self.mock_email.sent_messages[-1]["otp_code"], now_ts=t0 + 2)
+        _, login_res = self.svc.login("refund@example.com", "StrongPass123!", now_ts=t0 + 5)
+        tok = login_res["session_token"]
+        sub_svc.admin_configure_plan("premium_monthly", "BI Premium Monthly", 9900, "MONTHLY", active=True, pricing_confirmed=True, admin_username="secadmin")
+
+        mock_ord = MagicMock()
+        mock_ord.read.return_value = json.dumps({"payment_session_id": "cf_sess_1"}).encode("utf-8")
+        mock_ord.__enter__.return_value = mock_ord
+        with patch.dict("os.environ", {"BI_PAYMENTS_LIVE_ENABLED": "1"}), patch("urllib.request.urlopen", return_value=mock_ord):
+            ok_o, o_res = sub_svc.create_payment_order(tok, "premium_monthly", "UPI", gateway="cashfree", now_ts=t0 + 10)
+        self.assertTrue(ok_o)
+        oid = o_res["order_id"]
+
+        # Tampered amount rejected
+        tampered_get = MagicMock()
+        tampered_get.read.return_value = json.dumps({"order_status": "PAID", "order_amount": 1.0, "order_currency": "INR"}).encode("utf-8")
+        tampered_get.__enter__.return_value = tampered_get
+        with patch("urllib.request.urlopen", return_value=tampered_get):
+            ok_tamp, err_tamp = sub_svc.verify_cashfree_checkout(tok, oid, "cf_pay_1", now_ts=t0 + 15)
+        self.assertFalse(ok_tamp)
+        self.assertIn("amount mismatch", err_tamp["error"].lower())
+
+        # Valid Cashfree verify activates Premium
+        valid_get = MagicMock()
+        valid_get.read.return_value = json.dumps({"order_status": "PAID", "order_amount": 99.0, "order_currency": "INR"}).encode("utf-8")
+        valid_get.__enter__.return_value = valid_get
+        with patch("urllib.request.urlopen", return_value=valid_get):
+            ok_v, v_res = sub_svc.verify_cashfree_checkout(tok, oid, "cf_pay_1", now_ts=t0 + 20)
+        self.assertTrue(ok_v)
+        self.assertEqual("ACTIVE", v_res["status"])
+
+        # Partial refund via Cashfree webhook -> PARTIALLY_REFUNDED
+        part_wh = json.dumps({"id": "cf_ref_part", "type": "REFUND_STATUS_WEBHOOK", "data": {"order": {"order_id": oid}, "refund": {"refund_amount": 49.0}}}).encode("utf-8")
+        sig_p = base64.b64encode(hmac.new(b"cf_wh", b"1700030025" + part_wh, hashlib.sha256).digest()).decode("ascii")
+        ok_p, p_res = sub_svc.process_cashfree_webhook(part_wh, sig_p, "1700030025", now_ts=t0 + 25)
+        self.assertTrue(ok_p)
+        self.assertTrue(p_res["partial_refund"])
+
+        # Full refund via Cashfree webhook -> EXPIRED
+        full_wh = json.dumps({"id": "cf_ref_full", "type": "REFUND_STATUS_WEBHOOK", "data": {"order": {"order_id": oid}, "refund": {"refund_amount": 99.0}}}).encode("utf-8")
+        sig_f = base64.b64encode(hmac.new(b"cf_wh", b"1700030030" + full_wh, hashlib.sha256).digest()).decode("ascii")
+        ok_f, f_res = sub_svc.process_cashfree_webhook(full_wh, sig_f, "1700030030", now_ts=t0 + 30)
+        self.assertTrue(ok_f)
+        self.assertEqual("EXPIRED", f_res["status"])
+
 
 if __name__ == "__main__":
     unittest.main()

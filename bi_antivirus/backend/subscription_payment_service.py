@@ -565,7 +565,67 @@ class SubscriptionPaymentService:
             conn.commit()
         if event_type == "PAYMENT_SUCCESS_WEBHOOK" and order_id:
             return self._activate_paid_order(order_id=order_id, payment_id=payment_id, expected_email=None, now=now)
+        elif event_type == "REFUND_STATUS_WEBHOOK" and order_id:
+            refund_amt = payload.get("data", {}).get("refund", {}).get("refund_amount")
+            with self.db._lock, self.db._connect() as conn:
+                pay = conn.execute("SELECT * FROM payments WHERE order_id = ?", (order_id,)).fetchone()
+                if pay:
+                    refund_paise = int(round(float(refund_amt) * 100)) if refund_amt is not None else int(pay["amount_paise"])
+                    if 0 < refund_paise < int(pay["amount_paise"]):
+                        conn.execute("UPDATE payments SET status = 'PARTIALLY_REFUNDED', updated_at = ? WHERE id = ?", (now, pay["id"]))
+                        self._log_sub_event(conn, pay["user_id"], pay["email"], "CASHFREE_PARTIAL_REFUND", "ACTIVE", f"order={order_id} amount={refund_paise}", now)
+                        conn.commit()
+                        return True, {"handled": event_type, "partial_refund": True, "refund_amount_paise": refund_paise}
+                    conn.execute("UPDATE payments SET status = 'REFUNDED', updated_at = ? WHERE id = ?", (now, pay["id"]))
+                    conn.execute(
+                        "UPDATE subscriptions SET plan_id = 'free_standard', tier = 'FREE', status = 'EXPIRED', expires_at = 0 WHERE user_id = ?",
+                        (pay["user_id"],),
+                    )
+                    self._log_sub_event(conn, pay["user_id"], pay["email"], "CASHFREE_REFUND", "EXPIRED", f"order={order_id}", now)
+                    conn.commit()
+            return True, {"handled": event_type, "downgraded": True, "status": "EXPIRED"}
         return True, {"handled": event_type, "order_id": order_id}
+
+    def verify_cashfree_checkout(
+        self,
+        session_token: str,
+        order_id: str,
+        payment_id: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Server-side Cashfree order verification (never trusts client status)."""
+        now = now_ts if now_ts is not None else time.time()
+        prof = self.accounts.get_profile(session_token, now_ts=now)
+        if not prof:
+            return False, {"error": "Valid authenticated session required."}
+        if not self.cashfree.is_configured():
+            return False, {"error": "Cashfree credentials are not configured on backend."}
+        req = urllib.request.Request(
+            f"{self.cashfree.api_base}/orders/{order_id}",
+            headers={
+                "x-client-id": self.cashfree.app_id,
+                "x-client-secret": self.cashfree.secret_key,
+                "x-api-version": "2023-08-01",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                gw_order = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return False, {"error": "Unable to verify Cashfree order status."}
+        if str(gw_order.get("order_status", "")).upper() != "PAID":
+            return False, {"error": "Cashfree order is not paid yet."}
+        gw_amt_paise = int(round(float(gw_order.get("order_amount", 0)) * 100)) if gw_order.get("order_amount") is not None else None
+        gw_cur = gw_order.get("order_currency")
+        return self._activate_paid_order(
+            order_id=order_id,
+            payment_id=payment_id,
+            expected_email=prof["email"],
+            now=now,
+            expected_amount_paise=gw_amt_paise,
+            expected_currency=str(gw_cur) if gw_cur else None,
+        )
 
     def verify_razorpay_checkout(
         self,

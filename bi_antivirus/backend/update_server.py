@@ -704,6 +704,12 @@ class CentralUpdateHTTPSServer:
                         except Exception:
                             schema_ready = False
                         persistent_flag = os.environ.get("BI_STORAGE_PERSISTENT", "").strip() == "1"
+                        if backend_ref.accounts.db.is_postgres:
+                            persistence_mode = "persistent_postgres"
+                        elif persistent_flag:
+                            persistence_mode = "persistent_disk"
+                        else:
+                            persistence_mode = "ephemeral_testing"
                         self._send_json(
                             200,
                             {
@@ -711,10 +717,11 @@ class CentralUpdateHTTPSServer:
                                 "tls": bool(srv_use_tls or forwarded_https),
                                 "proxy_tls": not srv_use_tls,
                                 "service": "BI-Central-Update",
+                                "db_engine": backend_ref.accounts.db.engine_name,
                                 "accounts_db": "ok" if schema_ready else "degraded",
                                 "schema_version": schema_ver,
                                 "schema_ready": schema_ready,
-                                "storage_persistence": "persistent" if persistent_flag else "ephemeral_testing",
+                                "storage_persistence": persistence_mode,
                                 "email_mode": backend_ref.accounts.email_adapter.mode_name,
                                 "production_ready": bool(schema_ready and backend_ref.accounts.email_adapter.mode_name == "RESEND_LIVE"),
                             },
@@ -923,6 +930,13 @@ class CentralUpdateHTTPSServer:
                             order_id=data.get("order_id", ""),
                             payment_id=data.get("payment_id", ""),
                             signature=data.get("signature", ""),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/payments/cashfree/verify":
+                        ok, res = backend_ref.subscriptions.verify_cashfree_checkout(
+                            session_token=self._bearer_token(),
+                            order_id=data.get("order_id", ""),
+                            payment_id=data.get("payment_id", ""),
                         )
                         self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/admin/plans/configure":

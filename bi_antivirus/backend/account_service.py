@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from bi_antivirus.backend.db_adapter import open_postgres_connection
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("bi_antivirus.backend.account_service")
@@ -240,16 +241,27 @@ class AccountDatabase:
 
     SCHEMA_VERSION = 4
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_url = (
+            database_url
+            if database_url is not None
+            else (os.environ.get("BI_DATABASE_URL") or os.environ.get("DATABASE_URL") or "")
+        ).strip()
+        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self.engine_name = "postgresql" if self.is_postgres else "sqlite"
+        if not self.is_postgres:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._init_and_migrate()
 
     @contextlib.contextmanager
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
+        if self.is_postgres:
+            conn = open_postgres_connection(self.database_url)
+        else:
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn.row_factory = sqlite3.Row
         try:
             yield conn
         finally:
