@@ -49,7 +49,7 @@ data class FalsePositiveReportRecord(
     val status: String
 )
 
-class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
+class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION), ScanHistoryStore {
 
     companion object {
         private const val DATABASE_NAME = "bi_antivirus_history.db"
@@ -235,7 +235,7 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
         return db.insertWithOnConflict(TABLE_HISTORY, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun getRecentScans(limit: Int = 50): List<ScanResult> {
+    override fun getRecentScans(limit: Int): List<ScanResult> {
         val list = mutableListOf<ScanResult>()
         val db = readableDatabase
         val cursor = db.query(
@@ -336,7 +336,7 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
         return writableDatabase.insertWithOnConflict(TABLE_SESSIONS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    fun getScanSessions(limit: Int = 50): List<ScanSessionRecord> {
+    override fun getScanSessions(limit: Int): List<ScanSessionRecord> {
         val list = mutableListOf<ScanSessionRecord>()
         val cursor = readableDatabase.query(
             TABLE_SESSIONS,
@@ -522,8 +522,18 @@ class ScanHistoryDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE
         return list
     }
 
-    fun clearHistory() {
-        writableDatabase.delete(TABLE_HISTORY, null, null)
-        writableDatabase.delete(TABLE_SESSIONS, null, null)
+    @Synchronized
+    override fun clearHistory(): Int {
+        val db = writableDatabase
+        var deleted = 0
+        db.beginTransaction()
+        try {
+            deleted += db.delete(TABLE_HISTORY, null, null)
+            deleted += db.delete(TABLE_SESSIONS, null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return deleted
     }
 }

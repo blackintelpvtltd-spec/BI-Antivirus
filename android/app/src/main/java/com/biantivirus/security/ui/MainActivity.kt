@@ -13,9 +13,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
-import androidx.compose.animation.Crossfade
-import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -28,6 +26,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.*
 import androidx.lifecycle.lifecycleScope
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.biantivirus.security.ui.theme.BfxTransitions
 import com.biantivirus.security.BIAntivirusApp
 import com.biantivirus.security.core.AppScanProgress
 import com.biantivirus.security.core.InstalledAppThreat
@@ -82,12 +83,27 @@ class MainActivity : FragmentActivity() {
     private val accountManager by lazy { com.biantivirus.security.core.AccountManager(this) }
     private var accountUiState by mutableStateOf<com.biantivirus.security.core.AccountUiState?>(null)
     private var isFirstLaunchAuthPending by mutableStateOf(false)
-    private var authInitialMode by mutableStateOf("LOGIN")
+    private var authInitialMode by mutableStateOf("OTP_LOGIN")
     private var authPromptReason by mutableStateOf<String?>(null)
     private var pendingProtectedAction: (() -> Unit)? = null
     private var pendingFeatureLabel by mutableStateOf<String?>(null)
     private var showGuestAuthPrompt by mutableStateOf(false)
     private var dailyLimitStatus by mutableStateOf<com.biantivirus.security.core.UsageLimitStatus?>(null)
+    private var premiumUpgradeFeature by mutableStateOf<String?>(null)
+    private var historyScans by mutableStateOf<List<com.biantivirus.security.model.ScanResult>>(emptyList())
+    private var historySessions by mutableStateOf<List<com.biantivirus.security.storage.ScanSessionRecord>>(emptyList())
+    private var isHistoryClearing by mutableStateOf(false)
+
+    private fun refreshHistoryState() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val loadedScans = try { app.historyDatabase.getRecentScans() } catch (_: Exception) { emptyList() }
+            val loadedSessions = try { app.historyDatabase.getScanSessions() } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) {
+                historyScans = loadedScans
+                historySessions = loadedSessions
+            }
+        }
+    }
 
     private fun requireProtectedFeature(
         featureLabel: String,
@@ -98,22 +114,27 @@ class MainActivity : FragmentActivity() {
         if (!accountManager.isSignedIn()) {
             pendingProtectedAction = action
             pendingFeatureLabel = featureLabel
-            showGuestAuthPrompt = true
+            authInitialMode = "OTP_LOGIN"
+            authPromptReason = "Sign in with your Gmail/email OTP to use $featureLabel."
+            isFirstLaunchAuthPending = true
+            navigateTo(CurrentScreen.AUTH)
             return
         }
-        if (!consumesFreeQuota) {
+        val fid = featureId.lowercase()
+        val isFreeFeature = !consumesFreeQuota ||
+            fid in com.biantivirus.security.core.AccountManager.CORE_FREE_FEATURES ||
+            fid in com.biantivirus.security.core.AccountManager.ADDITIONAL_FREE_FEATURES
+        if (isFreeFeature) {
             action()
             return
         }
         lifecycleScope.launch(Dispatchers.IO) {
-            val usage = accountManager.consumeAdvancedFeature(featureId)
+            val entitlement = accountManager.fetchFeatureEntitlements(fid)
             withContext(Dispatchers.Main) {
-                if (usage.allowed) {
+                if (entitlement.allowed) {
                     action()
-                } else if (usage.limitReached) {
-                    dailyLimitStatus = usage
                 } else {
-                    Toast.makeText(this@MainActivity, usage.message.ifBlank { "Authentication required." }, Toast.LENGTH_SHORT).show()
+                    premiumUpgradeFeature = featureLabel
                 }
             }
         }
@@ -424,9 +445,17 @@ class MainActivity : FragmentActivity() {
                     navigateBack()
                 }
 
-                Crossfade(
+                AnimatedContent(
                     targetState = currentScreen,
-                    animationSpec = tween(durationMillis = if (uiAnimationsEnabled) 220 else 0),
+                    transitionSpec = {
+                        when (targetState) {
+                            CurrentScreen.LICENSE, CurrentScreen.AUTH, CurrentScreen.WEB_SHIELD, CurrentScreen.QR_SCANNER ->
+                                BfxTransitions.portalZoom(uiAnimationsEnabled)
+                            CurrentScreen.HISTORY, CurrentScreen.QUARANTINE ->
+                                BfxTransitions.paperBurn(uiAnimationsEnabled)
+                            else -> BfxTransitions.silkPage(uiAnimationsEnabled)
+                        }
+                    },
                     label = "screenTransition"
                 ) { activeScreen ->
                     when (activeScreen) {
@@ -443,15 +472,15 @@ class MainActivity : FragmentActivity() {
                                             currentScreen = CurrentScreen.DASHBOARD
                                         } else {
                                             isFirstLaunchAuthPending = true
-                                            authInitialMode = "LOGIN"
-                                            authPromptReason = "Your session expired. Please sign in or continue as Guest."
+                                            authInitialMode = "OTP_LOGIN"
+                                            authPromptReason = "Your session expired. Verify your Gmail / email OTP to continue."
                                             currentScreen = CurrentScreen.AUTH
                                         }
                                     }
                                 }
                             } else {
                                 isFirstLaunchAuthPending = true
-                                authInitialMode = "LOGIN"
+                                authInitialMode = "OTP_LOGIN"
                                 authPromptReason = null
                                 currentScreen = CurrentScreen.AUTH
                             }
@@ -499,7 +528,7 @@ class MainActivity : FragmentActivity() {
                             navigateTo(CurrentScreen.POSTURE)
                         },
                         onPrivacyClick = {
-                            requireProtectedFeature("Privacy Exposure Audit", consumesFreeQuota = true, featureId = "privacy_audit") {
+                            requireProtectedFeature("Privacy Exposure Audit", consumesFreeQuota = false, featureId = "privacy_audit") {
                                 navigateTo(CurrentScreen.PRIVACY)
                                 runPrivacyAudit()
                             }
@@ -516,7 +545,10 @@ class MainActivity : FragmentActivity() {
                                 navigateTo(CurrentScreen.QUARANTINE)
                             }
                         },
-                        onHistoryClick = { navigateTo(CurrentScreen.HISTORY) },
+                        onHistoryClick = {
+                            refreshHistoryState()
+                            navigateTo(CurrentScreen.HISTORY)
+                        },
                         onLicenseClick = {
                             licenseSummary = app.licenseManager.getStatusSummary()
                             navigateTo(CurrentScreen.LICENSE)
@@ -543,13 +575,14 @@ class MainActivity : FragmentActivity() {
                             }
                         },
                         onWifiSecurityClick = {
-                            requireProtectedFeature("Wi-Fi Security Audit", consumesFreeQuota = true, featureId = "wifi_security") {
+                            requireProtectedFeature("Wi-Fi Security Audit", consumesFreeQuota = false, featureId = "wifi_security") {
                                 navigateTo(CurrentScreen.WIFI_SECURITY)
                             }
                         },
                         accountState = accountUiState,
                         lastScanSummary = if (appScanResults.isEmpty()) "No app scan yet" else "${appScanResults.size} apps (${appScanResults.count { it.verdict != com.biantivirus.security.model.ScanVerdict.CLEAN }} flagged)",
                         intelStatusLabel = intelVersion.ifBlank { "Offline + Signed Sync" },
+                        animationsEnabled = uiAnimationsEnabled,
                         onAccountClick = {
                             authInitialMode = "LOGIN"
                             authPromptReason = null
@@ -563,16 +596,8 @@ class MainActivity : FragmentActivity() {
                         accountState = accountUiState ?: accountManager.getUiState(licenseSummary),
                         initialMode = authInitialMode,
                         promptReason = authPromptReason,
-                        onSkipAsGuest = if (!accountManager.isSignedIn()) {
-                            {
-                                app.preferencesManager.isFirstRunCompleted = true
-                                isFirstLaunchAuthPending = false
-                                authPromptReason = null
-                                pendingProtectedAction = null
-                                navigationStack.clear()
-                                currentScreen = CurrentScreen.DASHBOARD
-                            }
-                        } else null,
+                        isMandatoryGate = isFirstLaunchAuthPending && !accountManager.isSignedIn(),
+                        onSkipAsGuest = null,
                         onStateChanged = {
                             accountUiState = accountManager.getUiState(licenseSummary)
                             if (accountManager.isSignedIn()) {
@@ -584,14 +609,16 @@ class MainActivity : FragmentActivity() {
                                 navigationStack.clear()
                                 currentScreen = CurrentScreen.DASHBOARD
                                 deferred?.invoke()
+                            } else {
+                                isFirstLaunchAuthPending = true
+                                authInitialMode = "OTP_LOGIN"
+                                navigationStack.clear()
+                                currentScreen = CurrentScreen.AUTH
                             }
                         },
                         onBackClick = {
-                            if (isFirstLaunchAuthPending) {
-                                app.preferencesManager.isFirstRunCompleted = true
-                                isFirstLaunchAuthPending = false
-                                navigationStack.clear()
-                                currentScreen = CurrentScreen.DASHBOARD
+                            if (isFirstLaunchAuthPending && !accountManager.isSignedIn()) {
+                                showExitConfirmDialog = true
                             } else {
                                 navigateBack()
                             }
@@ -623,7 +650,7 @@ class MainActivity : FragmentActivity() {
                             try {
                                 startActivity(com.biantivirus.security.core.PermissionHelper.createAppSettingsIntent(pkgName))
                             } catch (e: Exception) {
-                                Toast.makeText(this, "Cannot open App Settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "Cannot open App Settings: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onStopAppScanClick = {
@@ -632,13 +659,13 @@ class MainActivity : FragmentActivity() {
                             isAppScanning = false
                             if (notificationGranted) {
                                 try {
-                                    com.biantivirus.security.service.ScanForegroundService.stopScanNotification(this)
+                                    com.biantivirus.security.service.ScanForegroundService.stopScanNotification(this@MainActivity)
                                 } catch (_: Exception) {}
                             }
                         },
                         onReportFalsePositiveClick = { threat ->
                             app.appScannerEngine.reportFalsePositiveLocally(threat, "User-flagged false positive")
-                            Toast.makeText(this, "False-positive report saved locally for review.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, "False-positive report saved locally for review.", Toast.LENGTH_SHORT).show()
                         },
                         onTrustAppClick = { threat ->
                             val saved = app.trustedAppsStore.trustApp(threat.packageName, threat.signingCertSha256)
@@ -659,9 +686,9 @@ class MainActivity : FragmentActivity() {
                                     } else item
                                 }
                                 refreshSecurityScore()
-                                Toast.makeText(this, "Trusted ${threat.appName} for this signing certificate.", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "Trusted ${threat.appName} for this signing certificate.", Toast.LENGTH_SHORT).show()
                             } else {
-                                Toast.makeText(this, "Cannot trust app: signing certificate unavailable.", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "Cannot trust app: signing certificate unavailable.", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onUntrustAppClick = { threat ->
@@ -682,7 +709,7 @@ class MainActivity : FragmentActivity() {
                                 } else item
                             }
                             refreshSecurityScore()
-                            Toast.makeText(this, "Revoked local trust for ${threat.appName}.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, "Revoked local trust for ${threat.appName}.", Toast.LENGTH_SHORT).show()
                         },
                         onCheckRecentInstallsClick = { startRecentInstallsScan() },
                         onExportAuditClick = { isJson ->
@@ -713,9 +740,9 @@ class MainActivity : FragmentActivity() {
                             isAuditing = isPrivacyAuditing,
                             onRefreshAudit = { runPrivacyAudit() },
                             onManageApp = { pkg ->
-                                val (openedExact, fallbackMsg) = com.biantivirus.security.core.PermissionHelper.openAppPermissionSettings(this, pkg)
+                                val (openedExact, fallbackMsg) = com.biantivirus.security.core.PermissionHelper.openAppPermissionSettings(this@MainActivity, pkg)
                                 if (!openedExact && !fallbackMsg.isNullOrBlank()) {
-                                    Toast.makeText(this, fallbackMsg, Toast.LENGTH_LONG).show()
+                                    Toast.makeText(this@MainActivity, fallbackMsg, Toast.LENGTH_LONG).show()
                                 }
                             },
                             onBackClick = { navigateBack() },
@@ -733,7 +760,7 @@ class MainActivity : FragmentActivity() {
                                 try {
                                     startActivity(com.biantivirus.security.core.PermissionHelper.createUsageAccessSettingsIntent())
                                 } catch (e: Exception) {
-                                    Toast.makeText(this, "Cannot open Usage Access settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(this@MainActivity, "Cannot open Usage Access settings: ${e.message}", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         )
@@ -748,7 +775,7 @@ class MainActivity : FragmentActivity() {
                                 try {
                                     startActivity(intent)
                                 } catch (e: Exception) {
-                                    Toast.makeText(this, "Cannot launch settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(this@MainActivity, "Cannot launch settings: ${e.message}", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             onBackClick = { navigateBack() }
@@ -763,11 +790,33 @@ class MainActivity : FragmentActivity() {
                     )
 
                     CurrentScreen.HISTORY -> HistoryScreen(
-                        scans = app.historyDatabase.getRecentScans(),
-                        sessions = app.historyDatabase.getScanSessions(),
+                        scans = historyScans,
+                        sessions = historySessions,
+                        isClearing = isHistoryClearing,
                         onClearHistoryClick = {
-                            app.historyDatabase.clearHistory()
-                            Toast.makeText(this, "History cleared.", Toast.LENGTH_SHORT).show()
+                            if (!isHistoryClearing) {
+                                isHistoryClearing = true
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val clearedOk = try {
+                                        app.historyDatabase.clearHistory()
+                                        true
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                    val reloadedScans = try { app.historyDatabase.getRecentScans() } catch (_: Exception) { emptyList() }
+                                    val reloadedSessions = try { app.historyDatabase.getScanSessions() } catch (_: Exception) { emptyList() }
+                                    withContext(Dispatchers.Main) {
+                                        historyScans = reloadedScans
+                                        historySessions = reloadedSessions
+                                        isHistoryClearing = false
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (clearedOk) "Scan history cleared." else "Unable to clear scan history.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
                         },
                         onBackClick = { navigateBack() }
                     )
@@ -784,7 +833,7 @@ class MainActivity : FragmentActivity() {
                                     try {
                                         startActivity(com.biantivirus.security.core.PermissionHelper.createUsageAccessSettingsIntent())
                                     } catch (e: Exception) {
-                                        Toast.makeText(this, "Cannot open Usage Access settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(this@MainActivity, "Cannot open Usage Access settings: ${e.message}", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                                 "local_vpn" -> navigateTo(CurrentScreen.WEB_SHIELD)
@@ -798,7 +847,7 @@ class MainActivity : FragmentActivity() {
                             try {
                                 startActivity(com.biantivirus.security.core.PermissionHelper.createAppSettingsIntent(packageName))
                             } catch (e: Exception) {
-                                Toast.makeText(this, "Cannot open settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "Cannot open settings: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onAppearanceChanged = { themeKey, accentKey, animEnabled ->
@@ -829,7 +878,7 @@ class MainActivity : FragmentActivity() {
                                 if (appLockManager.setPin(newPin)) {
                                     appLockEnabled = true
                                     val code = appLockManager.generateRecoveryCode()
-                                    Toast.makeText(this, "App Lock PIN enabled. Save your recovery code!", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(this@MainActivity, "App Lock PIN enabled. Save your recovery code!", Toast.LENGTH_SHORT).show()
                                     code
                                 } else {
                                     null
@@ -837,7 +886,7 @@ class MainActivity : FragmentActivity() {
                             } else {
                                 appLockManager.disableLock()
                                 appLockEnabled = false
-                                Toast.makeText(this, "App Lock disabled.", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "App Lock disabled.", Toast.LENGTH_SHORT).show()
                                 null
                             }
                         },
@@ -845,7 +894,7 @@ class MainActivity : FragmentActivity() {
                         onClearTrustedAppsClick = {
                             app.trustedAppsStore.clearAll()
                             trustedAppsCount = 0
-                            Toast.makeText(this, "Local trust exceptions cleared.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MainActivity, "Local trust exceptions cleared.", Toast.LENGTH_SHORT).show()
                         },
                         onRevisitIntroClick = {
                             navigationStack.clear()
@@ -893,7 +942,7 @@ class MainActivity : FragmentActivity() {
                             try {
                                 startActivity(com.biantivirus.security.core.PermissionHelper.createAppSettingsIntent(packageName))
                             } catch (e: Exception) {
-                                Toast.makeText(this, "Cannot open settings: ${e.message}", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@MainActivity, "Cannot open settings: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onBackClick = { navigateBack() }
@@ -1202,6 +1251,20 @@ class MainActivity : FragmentActivity() {
                                     Text("Biometrics", color = com.biantivirus.security.ui.theme.GoldAccent)
                                 }
                             }
+                        }
+                    )
+                }
+
+                premiumUpgradeFeature?.let { featureTitle ->
+                    com.biantivirus.security.ui.components.PremiumUpgradeDialog(
+                        featureName = featureTitle,
+                        onUpgradeClick = {
+                            premiumUpgradeFeature = null
+                            licenseSummary = app.licenseManager.getStatusSummary()
+                            navigateTo(CurrentScreen.LICENSE)
+                        },
+                        onDismiss = {
+                            premiumUpgradeFeature = null
                         }
                     )
                 }

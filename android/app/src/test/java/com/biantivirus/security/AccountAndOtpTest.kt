@@ -388,4 +388,34 @@ class AccountAndOtpTest {
             try { server.close() } catch (_: Throwable) {}
         }
     }
+
+    @Test
+    fun `passwordless email otp login and feature based entitlements enforce free vs premium`() {
+        var now = 2_000_000L
+        val mgr = AccountManager(context = null, timeProvider = { now }, backendUrlOverride = "")
+
+        val reqRes = mgr.requestEmailOtpLogin("newuser@gmail.com")
+        assertTrue(reqRes.success)
+        assertNotNull(reqRes.qaTestOtp)
+
+        // Wrong OTP fails
+        val bad = mgr.verifyEmailOtpLogin("newuser@gmail.com", "000000")
+        assertFalse(bad.success)
+
+        // Valid OTP logs in & creates session
+        val ok = mgr.verifyEmailOtpLogin("newuser@gmail.com", reqRes.qaTestOtp!!)
+        assertTrue(ok.success)
+        assertTrue(mgr.isSignedIn())
+
+        // Core & Additional Free features allowed on Free
+        assertTrue(mgr.checkFeatureAccessLocal("core_app_scan", isPremiumActive = false).allowed)
+        assertTrue(mgr.checkFeatureAccessLocal("privacy_audit", isPremiumActive = false).allowed)
+        assertTrue(mgr.checkFeatureAccessLocal("wifi_security", isPremiumActive = false).allowed)
+
+        // Premium-only features blocked on Free, unlocked on Premium
+        val webFree = mgr.checkFeatureAccessLocal("web_shield", isPremiumActive = false)
+        assertFalse(webFree.allowed)
+        assertTrue(webFree.requiresPremium)
+        assertTrue(mgr.checkFeatureAccessLocal("web_shield", isPremiumActive = true).allowed)
+    }
 }

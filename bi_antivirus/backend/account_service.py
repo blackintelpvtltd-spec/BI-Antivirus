@@ -653,7 +653,7 @@ class AccountService:
         clean_email = self._normalize_email(email)
         corr_id = secrets.token_hex(6)
         self._log_event("otp_request_received", corr_id, purpose=purpose)
-        if purpose not in ("verify_email", "password_reset"):
+        if purpose not in ("verify_email", "password_reset", "login_otp"):
             return False, {"error": "Invalid OTP purpose.", "correlation_id": corr_id}
         now = now_ts if now_ts is not None else time.time()
 
@@ -813,10 +813,13 @@ class AccountService:
 
             conn.execute("UPDATE email_otps SET consumed = 1 WHERE id = ?", (row["id"],))
             resp: Dict[str, Any] = {"verified": True, "email": clean_email, "purpose": purpose}
-            if purpose == "verify_email":
+            if purpose in ("verify_email", "login_otp"):
                 conn.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE email = ?", (now, clean_email))
                 user = conn.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
-                if user and ("account_status" not in user.keys() or str(user["account_status"]).upper() != "SUSPENDED"):
+                if user and ("account_status" in user.keys() and str(user["account_status"]).upper() == "SUSPENDED"):
+                    conn.commit()
+                    return False, {"error": "This account has been suspended."}
+                if user:
                     raw_token = secrets.token_urlsafe(32)
                     tok_hash = self._hash_session_token(raw_token)
                     conn.execute(
@@ -1375,3 +1378,93 @@ class AccountService:
             "schema_version": self.db.SCHEMA_VERSION,
             "email_mode": self.email_adapter.mode_name,
         }
+
+    CORE_FREE_FEATURES = (
+        "core_app_scan",
+        "core_file_scan",
+        "core_folder_scan",
+        "core_quarantine",
+        "posture_audit",
+        "scan_history",
+    )
+    ADDITIONAL_FREE_FEATURES = (
+        "privacy_audit",
+        "wifi_security",
+    )
+    PREMIUM_ONLY_FEATURES = (
+        "web_shield",
+        "qr_scanner",
+        "oem_shield",
+        "rocket_boost",
+        "performance_center",
+    )
+
+    def request_email_otp_login(
+        self,
+        email: str,
+        now_ts: Optional[float] = None,
+        client_ip: str = "",
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Passwordless Gmail/email OTP sign-in: preserves existing accounts and provisions Free accounts safely."""
+        clean_email = self._normalize_email(email)
+        if not EMAIL_RE.match(clean_email):
+            return False, {"error": "Please enter a valid email address."}
+        now = now_ts if now_ts is not None else time.time()
+        with self.db._lock, self.db._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT id, account_status FROM users WHERE email = ?", (clean_email,)).fetchone()
+            if existing and "account_status" in existing.keys() and str(existing["account_status"]).upper() == "SUSPENDED":
+                conn.rollback()
+                return False, {"error": "This account has been suspended."}
+            if not existing:
+                pw_salt = secrets.token_hex(16)
+                pw_hash = self._hash_password(secrets.token_urlsafe(32), pw_salt)
+                cur = conn.execute(
+                    """
+                    INSERT INTO users(email, display_name, password_hash, password_salt, email_verified, created_at, updated_at, account_status)
+                    VALUES (?, '', ?, ?, 0, ?, ?, 'ACTIVE')
+                    """,
+                    (clean_email, pw_hash, pw_salt, now, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at)
+                    VALUES (?, 'free_standard', 'FREE', 'ACTIVE', ?, 0)
+                    """,
+                    (cur.lastrowid, now),
+                )
+                self._audit(conn, clean_email, "ACCOUNT_PROVISIONED_OTP_LOGIN", "Free plan assigned", now)
+            conn.commit()
+        return self.send_otp(clean_email, purpose="login_otp", now_ts=now, client_ip=client_ip)
+
+    def get_user_entitlements(
+        self,
+        session_token: str,
+        feature_id: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Authoritative server-side feature-based Free vs. Premium entitlement check."""
+        now = now_ts if now_ts is not None else time.time()
+        prof = self.get_profile(session_token, now_ts=now)
+        if not prof:
+            return False, {"error": "Valid authenticated session required."}
+        is_premium = str(prof.get("tier", "FREE")).upper() == "PREMIUM" and str(prof.get("subscription_status", "")).upper() == "ACTIVE"
+        free_set = set(self.CORE_FREE_FEATURES) | set(self.ADDITIONAL_FREE_FEATURES)
+        payload: Dict[str, Any] = {
+            "tier": "PREMIUM" if is_premium else "FREE",
+            "plan_id": prof.get("plan_id", "free_standard"),
+            "status": prof.get("subscription_status", "ACTIVE"),
+            "core_antivirus_unlimited": True,
+            "free_features": list(self.CORE_FREE_FEATURES) + list(self.ADDITIONAL_FREE_FEATURES),
+            "premium_features": list(self.PREMIUM_ONLY_FEATURES),
+        }
+        if feature_id:
+            fid = feature_id.strip().lower()
+            is_free_feature = fid in free_set
+            allowed = is_premium or is_free_feature
+            payload["feature_id"] = fid
+            payload["allowed"] = allowed
+            payload["requires_premium"] = not is_free_feature
+            if not allowed:
+                payload["reason"] = "This feature requires BI Antivirus Premium."
+        return True, payload

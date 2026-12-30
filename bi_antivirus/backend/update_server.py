@@ -808,6 +808,12 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/usage/status":
                         ok, res = backend_ref.accounts.get_usage_status(self._bearer_token())
                         self._send_json(200 if ok else 401, res)
+                    elif path == "/api/v1/entitlements":
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        fid = qs.get("feature_id", [None])[0]
+                        ok, res = backend_ref.accounts.get_user_entitlements(self._bearer_token(), feature_id=fid)
+                        self._send_json(200 if ok else 401, res)
                     elif path == "/api/v1/user/dashboard":
                         ok, res = backend_ref.accounts.get_user_dashboard_data(self._bearer_token())
                         self._send_json(200 if ok else 401, res)
@@ -922,6 +928,19 @@ class CentralUpdateHTTPSServer:
                             email=data.get("email", ""),
                             otp_code=data.get("otp_code", ""),
                             purpose=data.get("purpose", "verify_email"),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/auth/email-otp/request":
+                        ok, res = backend_ref.accounts.request_email_otp_login(
+                            email=data.get("email", ""),
+                            client_ip=self._client_ip(),
+                        )
+                        self._send_json(200 if ok else (429 if "wait" in str(res.get("error", "")).lower() or "many" in str(res.get("error", "")).lower() else 400), res)
+                    elif path == "/api/v1/auth/email-otp/verify":
+                        ok, res = backend_ref.accounts.verify_otp(
+                            email=data.get("email", ""),
+                            otp_code=data.get("otp_code", ""),
+                            purpose="login_otp",
                         )
                         self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/auth/login":

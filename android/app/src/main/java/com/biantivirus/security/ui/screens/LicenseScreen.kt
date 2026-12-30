@@ -4,13 +4,14 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,15 +19,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.biantivirus.security.core.AccountManager
-import com.biantivirus.security.core.Edition
 import com.biantivirus.security.core.LicenseStatusSummary
 import com.biantivirus.security.core.PaymentHistoryItem
 import com.biantivirus.security.core.SubscriptionPlanInfo
 import com.biantivirus.security.core.SubscriptionStateResult
-import com.biantivirus.security.core.UsageLimitStatus
+import com.biantivirus.security.ui.components.APPROVED_PREMIUM_PLANS
 import com.biantivirus.security.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -50,7 +52,6 @@ fun LicenseScreen(
     val acctMgr = remember(context, accountManager) { accountManager ?: AccountManager(context) }
 
     var subState by remember { mutableStateOf(SubscriptionStateResult(false)) }
-    var usageState by remember { mutableStateOf<UsageLimitStatus?>(null) }
     var plans by remember { mutableStateOf<List<SubscriptionPlanInfo>>(emptyList()) }
     var history by remember { mutableStateOf<List<PaymentHistoryItem>>(emptyList()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -59,11 +60,9 @@ fun LicenseScreen(
         withContext(Dispatchers.IO) {
             val (_, p) = acctMgr.fetchSubscriptionPlans()
             val s = acctMgr.fetchSubscriptionState()
-            val u = acctMgr.fetchUsageStatus()
             val h = acctMgr.fetchPaymentHistory()
             plans = p
             subState = s
-            usageState = u
             history = h.items
         }
     }
@@ -90,38 +89,25 @@ fun LicenseScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onBackClick) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = GoldAccent
-                    )
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = GoldAccent)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Column {
-                    Text(
-                        text = "SUBSCRIPTION & LICENSING",
-                        color = GoldAccent,
-                        fontSize = 18.sp,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = "Black Intel Cyber Defense Edition Management",
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
+                    Text("SUBSCRIPTION & PLANS", color = GoldAccent, fontSize = 18.sp, style = MaterialTheme.typography.titleMedium)
+                    Text("Black Intel Cyber Defense Entitlements", color = TextSecondary, fontSize = 12.sp)
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Current Status Card
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(14.dp))
                     .background(BgCard)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
-                    .padding(20.dp)
+                    .border(1.dp, if (isPremium) StatusSafe.copy(alpha = 0.5f) else GoldAccent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                    .padding(18.dp)
             ) {
                 Column {
                     Row(
@@ -134,10 +120,10 @@ fun LicenseScreen(
                                 text = if (isPremium) "PREMIUM EDITION" else "FREE EDITION",
                                 color = badgeColor,
                                 fontSize = 18.sp,
-                                style = MaterialTheme.typography.titleMedium
+                                fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                text = if (isPremium) "Unlimited Sovereign Defense Active" else "Standard Protection & Daily Quota",
+                                text = if (isPremium) "All Security & Optimization Tools Unlocked" else "Unlimited Core Antivirus Protection",
                                 color = TextSecondary,
                                 fontSize = 12.sp
                             )
@@ -150,112 +136,161 @@ fun LicenseScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
-                    HorizontalDivider(color = BorderSubtle)
                     Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = BorderSubtle)
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     if (isPremium) {
-                        Text(
-                            text = "License Key: ${status.licenseKey ?: "Active"}",
-                            color = TextPrimary,
-                            fontSize = 13.sp
-                        )
+                        Text("License Key: ${status.licenseKey ?: "Active"}", color = TextPrimary, fontSize = 13.sp)
                         Spacer(modifier = Modifier.height(4.dp))
+                        Text("Entitlement: Unlimited Core + Premium Security Suite", color = StatusSafe, fontSize = 12.sp)
+                    } else {
                         Text(
-                            text = "Entitlement: Unlimited On-Demand & Deep Scans",
+                            text = "Core Protection: App Integrity Scan, File/APK Scan, Folder Scan, Quarantine Vault, Privacy Audit & Wi-Fi Security are Unlimited on Free.",
                             color = StatusSafe,
                             fontSize = 12.sp
                         )
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
-                                Text("Daily Scans Used", color = TextSecondary, fontSize = 11.sp)
-                                Text("${status.scansUsedToday} / ${status.maxFreeScansPerDay}", color = TextPrimary, fontSize = 14.sp)
-                            }
-                            Column {
-                                Text("Remaining Today", color = TextSecondary, fontSize = 11.sp)
-                                Text("${status.remainingScans} Scans", color = if (status.remainingScans > 0) StatusSafe else StatusThreat, fontSize = 14.sp)
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text("Resets In", color = TextSecondary, fontSize = 11.sp)
-                                Text(status.resetTimeRemainingText, color = GoldAccent, fontSize = 14.sp)
-                            }
-                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Edition Comparison Card
-            Text(
-                text = "EDITION CAPABILITY COMPARISON",
-                color = TextSecondary,
-                fontSize = 12.sp,
-                style = MaterialTheme.typography.labelMedium
-            )
-
+            // Horizontally Scrollable Premium Plans Section
+            Text("PREMIUM SUBSCRIPTION PLANS", color = GoldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text("Swipe horizontally to compare durations. Auto-renewal is disabled.", color = TextSecondary, fontSize = 11.sp)
             Spacer(modifier = Modifier.height(10.dp))
 
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                items(APPROVED_PREMIUM_PLANS) { plan ->
+                    Box(
+                        modifier = Modifier
+                            .width(236.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BgCard)
+                            .border(1.dp, GoldAccent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            .padding(16.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(plan.title, color = GoldAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Text("Duration: ${plan.duration}", color = TextSecondary, fontSize = 12.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = plan.originalPrice,
+                                    color = TextMuted,
+                                    fontSize = 14.sp,
+                                    textDecoration = TextDecoration.LineThrough
+                                )
+                                Text(
+                                    text = plan.discountedPrice,
+                                    color = GoldAccent,
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                            Text("• Web & Link Shield + QR Scanner", color = TextPrimary, fontSize = 11.sp)
+                            Text("• OEM Shield + Rocket Boost", color = TextPrimary, fontSize = 11.sp)
+                            Text("• Performance Center", color = TextPrimary, fontSize = 11.sp)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Button(
+                                onClick = {
+                                    statusMessage = "Payment activation is disabled (BI_PAYMENTS_LIVE_ENABLED=0). No charge was made."
+                                },
+                                enabled = false,
+                                colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Checkout Disabled", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // 7-Day Paid Trial Card (₹1)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(BgCard)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(BgElevated)
+                    .border(1.dp, GoldAccent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
                     .padding(16.dp)
             ) {
-                Column {
-                    ComparisonRow("Feature", "Free", "Premium", isHeader = true)
-                    HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 6.dp))
-                    ComparisonRow("Daily Scans", "5 Scans/Day", "Unlimited")
-                    ComparisonRow("App Integrity Scan", "Included", "Included")
-                    ComparisonRow("SAF File & Folder Scan", "Included", "Included")
-                    ComparisonRow("Premium Deep Scan", "Locked 🔒", "Unlocked ✨")
-                    ComparisonRow("Privacy Exposure Audit", "Basic", "Advanced")
-                    ComparisonRow("Zip-Slip Archive Defense", "Included", "Included")
-                    ComparisonRow("OEM Background Shield", "Standard", "Full Persistence")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("7-DAY PAID TRIAL • ₹1", color = GoldAccent, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
+                        Text("Duration: 7 days • Paid trial (not a ₹0 free trial)", color = TextPrimary, fontSize = 12.sp)
+                        Text("Razorpay (Primary) & Cashfree (Backup) checkout disabled pending activation. No AutoPay.", color = TextSecondary, fontSize = 11.sp)
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Button(
+                        onClick = {
+                            statusMessage = "₹1 trial checkout is disabled (BI_PAYMENTS_LIVE_ENABLED=0)."
+                        },
+                        enabled = false,
+                        colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("₹1 Trial", fontSize = 12.sp)
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Activation Card
-            Text(
-                text = "LICENSE ACTIVATION",
-                color = TextSecondary,
-                fontSize = 12.sp,
-                style = MaterialTheme.typography.labelMedium
-            )
-
+            // Feature-Based Edition Comparison
+            Text("FEATURE-BASED ACCESS MATRIX", color = TextSecondary, fontSize = 12.sp, style = MaterialTheme.typography.labelMedium)
             Spacer(modifier = Modifier.height(10.dp))
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(BgCard)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
                     .padding(16.dp)
             ) {
                 Column {
-                    Text(
-                        text = "Enter License Key",
-                        color = GoldAccent,
-                        fontSize = 14.sp,
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Text(
-                        text = "Format: BI-PREM-XXXX-XXXX-XXXX-XXXX",
-                        color = TextSecondary,
-                        fontSize = 11.sp
-                    )
+                    ComparisonRow("Feature", "Free", "Premium", isHeader = true)
+                    HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 6.dp))
+                    ComparisonRow("Core App, File & Folder Scans", "Unlimited", "Unlimited")
+                    ComparisonRow("Quarantine & Posture Audit", "Unlimited", "Unlimited")
+                    ComparisonRow("Privacy & Wi-Fi Audits", "Included", "Included")
+                    ComparisonRow("Web Shield & QR Scanner", "Premium", "Unlocked")
+                    ComparisonRow("OEM Shield & Rocket Boost", "Premium", "Unlocked")
+                    ComparisonRow("Performance Center", "Premium", "Unlocked")
+                }
+            }
 
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // License Key Activation Card
+            Text("LICENSE KEY ACTIVATION", color = TextSecondary, fontSize = 12.sp, style = MaterialTheme.typography.labelMedium)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(BgCard)
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                    .padding(16.dp)
+            ) {
+                Column {
+                    Text("Enter License Key", color = GoldAccent, fontSize = 14.sp, style = MaterialTheme.typography.titleSmall)
+                    Text("Format: BI-PREM-XXXX-XXXX-XXXX-XXXX", color = TextSecondary, fontSize = 11.sp)
                     Spacer(modifier = Modifier.height(12.dp))
-
                     OutlinedTextField(
                         value = keyInput,
                         onValueChange = { keyInput = it.uppercase() },
@@ -269,30 +304,21 @@ fun LicenseScreen(
                         ),
                         singleLine = true
                     )
-
                     Spacer(modifier = Modifier.height(14.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
                                 val (ok, msg) = onActivateKey(keyInput)
                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 if (ok) keyInput = ""
                             },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GoldAccent,
-                                contentColor = BgDarkest
-                            ),
+                            colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Activate Key", fontSize = 13.sp)
                         }
-
-                            if (isPremium) {
+                        if (isPremium) {
                             OutlinedButton(
                                 onClick = {
                                     onDeactivate()
@@ -311,22 +337,13 @@ fun LicenseScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Subscription & Razorpay UPI/Card Checkout Card
-            Text(
-                text = "SUBSCRIPTION & BILLING",
-                color = TextSecondary,
-                fontSize = 12.sp,
-                style = MaterialTheme.typography.labelMedium
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
+            // Account Subscription & Payment History Card
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(BgCard)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(10.dp))
+                    .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
                     .padding(16.dp)
             ) {
                 Column {
@@ -344,9 +361,6 @@ fun LicenseScreen(
                                     color = TextSecondary,
                                     fontSize = 11.sp
                                 )
-                            }
-                            if (subState.renewalReminderDue) {
-                                Text("Renewal reminder: expires within 7 days", color = GoldAccent, fontSize = 11.sp)
                             }
                         }
                         if (subState.status == "ACTIVE" && !subState.cancelAtPeriodEnd) {
@@ -368,66 +382,6 @@ fun LicenseScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    usageState?.takeIf { it.success && !it.unlimited }?.let { u ->
-                        val hrs = u.resetInSeconds / 3600
-                        val mins = (u.resetInSeconds % 3600) / 60
-                        Text(
-                            text = "Advanced Feature Daily Usage: ${u.usedToday} / ${u.dailyLimit} (Resets in ${hrs}h ${mins}m UTC)",
-                            color = if (u.limitReached) StatusThreat else TextSecondary,
-                            fontSize = 11.sp
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                    }
-
-                    Text(
-                        text = "Payment Integration: Pending (Gateway Not Connected Yet — No Charges)",
-                        color = GoldAccent,
-                        fontSize = 11.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    val displayPlans = plans.filter { it.tier == "PREMIUM" }.ifEmpty {
-                        listOf(
-                            SubscriptionPlanInfo("premium_monthly_proposed", "BI Antivirus Premium (Monthly)", "PREMIUM", active = false, pricingConfirmed = false, priceDisplay = "₹99/month", billingPeriod = "MONTHLY"),
-                            SubscriptionPlanInfo("premium_yearly_proposed", "BI Antivirus Premium (Yearly)", "PREMIUM", active = false, pricingConfirmed = false, priceDisplay = "₹599/year", billingPeriod = "YEARLY")
-                        )
-                    }
-
-                    displayPlans.forEach { plan ->
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
-                                .padding(10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(plan.name, color = TextPrimary, fontSize = 13.sp)
-                                Text(
-                                    text = plan.priceDisplay ?: "Proposed pricing pending",
-                                    color = GoldAccent,
-                                    fontSize = 12.sp
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    statusMessage = "Payment gateway is pending setup by owner. No charge was made."
-                                },
-                                enabled = false,
-                                colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text("Pending", fontSize = 12.sp)
-                            }
-                        }
-                    }
-
                     statusMessage?.let { msg ->
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(msg, color = GoldAccent, fontSize = 11.sp)
@@ -437,7 +391,7 @@ fun LicenseScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = BorderSubtle)
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Recent Transactions", color = TextSecondary, fontSize = 11.sp)
+                        Text("Recent Transactions & Receipts", color = TextSecondary, fontSize = 11.sp)
                         history.take(5).forEach { item ->
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
@@ -462,9 +416,7 @@ fun ComparisonRow(
     isHeader: Boolean = false
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -477,7 +429,7 @@ fun ComparisonRow(
         )
         Text(
             text = free,
-            color = if (isHeader) TextSecondary else (if (free.contains("Locked")) StatusThreat else TextSecondary),
+            color = if (isHeader) TextSecondary else (if (free == "Premium") GoldAccent else StatusSafe),
             fontSize = 11.sp,
             modifier = Modifier.weight(1f)
         )

@@ -1,12 +1,15 @@
 package com.biantivirus.security.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -16,9 +19,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.biantivirus.security.R
@@ -49,33 +56,41 @@ fun DashboardScreen(
     accountState: AccountUiState? = null,
     lastScanSummary: String = "No scan completed yet",
     intelStatusLabel: String = "Offline + Signed Sync",
+    animationsEnabled: Boolean = true,
     onAccountClick: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     var showBreakdownDialog by remember { mutableStateOf(false) }
 
-    val score = scoreReport?.overallScore ?: 95
-    val statusText = scoreReport?.statusText ?: "SECURE"
+    val isPremium = licenseSummary?.isPremium ?: false
+    val hasRealScore = scoreReport != null
+    val score = scoreReport?.overallScore ?: 0
+    val statusText = scoreReport?.statusText ?: "READY"
     val scoreColor = when {
+        !hasRealScore -> GoldAccent
         score >= 85 -> StatusSafe
         score >= 60 -> GoldAccent
         else -> StatusDanger
     }
+    val sweepFraction by animateFloatAsState(
+        targetValue = if (hasRealScore) (score.coerceIn(0, 100) / 100f) else 0.15f,
+        animationSpec = tween(durationMillis = 650),
+        label = "scoreSweep"
+    )
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgDarkest)
+    SunsetScrollBackdrop(
+        scrollState = scrollState,
+        modifier = Modifier.fillMaxSize()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 720.dp)
+                .widthIn(max = 760.dp)
                 .align(Alignment.TopCenter)
                 .padding(16.dp)
                 .verticalScroll(scrollState)
         ) {
-            // App Header with Official Black Intel Eagle Emblem
+            // Branded Top Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -87,7 +102,7 @@ fun DashboardScreen(
                         contentDescription = "Black Intel Eagle Emblem",
                         modifier = Modifier
                             .size(46.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(12.dp))
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
@@ -95,31 +110,30 @@ fun DashboardScreen(
                             text = "BI ANTIVIRUS",
                             color = GoldAccent,
                             fontSize = 20.sp,
-                            style = MaterialTheme.typography.titleLarge
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.8.sp
                         )
                         Text(
-                            text = "Enterprise Sovereign Defense",
+                            text = "BLACK INTEL • SOVEREIGN DEFENSE",
                             color = TextSecondary,
-                            fontSize = 12.sp
+                            fontSize = 11.sp
                         )
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val isPrem = licenseSummary?.isPremium ?: false
-                    val remaining = licenseSummary?.remainingScans ?: 5
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isPrem) StatusSafe.copy(alpha = 0.15f) else BgCard)
-                            .border(1.dp, if (isPrem) StatusSafe else GoldAccent, RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (isPremium) StatusSafe.copy(alpha = 0.16f) else GoldAccent.copy(alpha = 0.14f))
+                            .border(1.dp, if (isPremium) StatusSafe else GoldAccent, RoundedCornerShape(999.dp))
                             .clickable { onLicenseClick() }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = if (isPrem) "PREMIUM 💎" else "FREE ($remaining/5)",
-                            color = if (isPrem) StatusSafe else GoldAccent,
+                            text = if (isPremium) "PREMIUM" else "FREE PLAN",
+                            color = if (isPremium) StatusSafe else GoldAccent,
                             fontSize = 11.sp,
-                            style = MaterialTheme.typography.labelMedium
+                            fontWeight = FontWeight.Bold
                         )
                     }
                     Spacer(modifier = Modifier.width(6.dp))
@@ -129,42 +143,52 @@ fun DashboardScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            // Hero Health Dial Card (Intelligent Security Score 0-100)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(BgCard)
-                    .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
-                    .padding(20.dp)
+            // Hero Protection & Security Score Card (Liquid Glass + Pond Ripple + Flashlight Spotlight)
+            PondFlashlightSurface(
+                animationsEnabled = animationsEnabled,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Column {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Circular Health Dial Indicator
                         Box(
-                            modifier = Modifier
-                                .size(72.dp)
-                                .clip(CircleShape)
-                                .background(BgElevated)
-                                .border(3.dp, scoreColor, CircleShape),
+                            modifier = Modifier.size(82.dp),
                             contentAlignment = Alignment.Center
                         ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                drawArc(
+                                    color = BorderSubtle,
+                                    startAngle = -90f,
+                                    sweepAngle = 360f,
+                                    useCenter = false,
+                                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
+                                )
+                                drawArc(
+                                    color = scoreColor,
+                                    startAngle = -90f,
+                                    sweepAngle = 360f * sweepFraction,
+                                    useCenter = false,
+                                    style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
+                                )
+                            }
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = "$score",
+                                    text = if (hasRealScore) "$score" else "--",
                                     color = scoreColor,
                                     fontSize = 22.sp,
-                                    style = MaterialTheme.typography.titleLarge
+                                    fontWeight = FontWeight.ExtraBold
                                 )
                                 Text(
-                                    text = "HEALTH",
+                                    text = if (hasRealScore) "SCORE" else "READY",
                                     color = TextSecondary,
-                                    fontSize = 8.sp
+                                    fontSize = 9.sp
                                 )
                             }
                         }
@@ -172,80 +196,76 @@ fun DashboardScreen(
                         Spacer(modifier = Modifier.width(16.dp))
 
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = when (statusText) {
+                                    "SECURE" -> "SYSTEM SECURE"
+                                    "ATTENTION" -> "ATTENTION REQUIRED"
+                                    "READY" -> "PROTECTION READY"
+                                    else -> "ENDPOINT AT RISK"
+                                },
+                                color = scoreColor,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = "Last scan: $lastScanSummary",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                            if (hasRealScore) {
+                                Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = when (statusText) {
-                                        "SECURE" -> "SYSTEM SECURE"
-                                        "ATTENTION" -> "ATTENTION REQUIRED"
-                                        else -> "ENDPOINT AT RISK"
-                                    },
-                                    color = scoreColor,
-                                    fontSize = 17.sp,
-                                    style = MaterialTheme.typography.titleMedium
+                                    text = "View Score Breakdown",
+                                    color = GoldAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable { showBreakdownDialog = true }
                                 )
                             }
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "AI-assisted heuristics, posture audit & offline DB",
-                                color = TextSecondary,
-                                fontSize = 11.sp
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "View Score Breakdown",
-                                color = GoldAccent,
-                                fontSize = 12.sp,
-                                modifier = Modifier.clickable { showBreakdownDialog = true }
-                            )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Button(
-                        onClick = onRocketBoostClick,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = GoldAccent,
-                            contentColor = BgDarkest
-                        ),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                    // Primary Scan CTAs (Always Free & Unlimited)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Quick Smart Scan",
-                            fontSize = 14.sp,
-                            style = MaterialTheme.typography.titleSmall
-                        )
+                        Button(
+                            onClick = onScanAllAppsClick,
+                            colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1.2f).height(46.dp)
+                        ) {
+                            Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Quick Smart Scan", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onScanDocumentClick,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f).height(46.dp)
+                        ) {
+                            Icon(Icons.Default.InsertDriveFile, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(17.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Scan File", color = GoldAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
                     HorizontalDivider(color = BorderSubtle)
-                    Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
-                            Text("Signatures", color = TextSecondary, fontSize = 11.sp)
-                            Text(intelStatusLabel, color = TextPrimary, fontSize = 12.sp)
-                        }
-                        Column {
-                            Text("App Shield", color = TextSecondary, fontSize = 11.sp)
-                            Text("ACTIVE", color = StatusSafe, fontSize = 12.sp)
-                        }
-                        Column {
-                            Text("Storage Mode", color = TextSecondary, fontSize = 11.sp)
-                            Text("Standard Safe Mode", color = GoldAccent, fontSize = 12.sp)
-                        }
+                        TelemetryMiniCol("Threat Intel", intelStatusLabel, TextPrimary)
+                        TelemetryMiniCol("Real-Time Shield", "ACTIVE", StatusSafe)
+                        TelemetryMiniCol("Storage Mode", "Standard Safe Mode", GoldAccent)
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
                     HorizontalDivider(color = BorderSubtle)
-                    Spacer(modifier = Modifier.height(10.dp))
 
+                    // Account & Subscription Strip
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -255,209 +275,284 @@ fun DashboardScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (accountState?.isSignedIn == true) {
-                                    "Account: ${accountState.email ?: "Signed In"}"
-                                } else {
-                                    "Account: Guest (Tap to Sign In / Register Free)"
-                                },
+                                text = accountState?.email?.takeIf { it.isNotBlank() } ?: "Account Not Signed In",
                                 color = TextPrimary,
-                                fontSize = 12.sp
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Plan: ${accountState?.activePlanName ?: "BI Antivirus Free Plan"} • Last Scan: $lastScanSummary",
+                                text = "${accountState?.activePlanName ?: "BI Antivirus Free Plan"} • Core Antivirus Unlimited",
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
                         }
-                        Icon(Icons.Default.AccountCircle, contentDescription = "Account", tint = GoldAccent, modifier = Modifier.size(22.dp))
+                        Icon(Icons.Default.AccountCircle, contentDescription = "Account", tint = GoldAccent, modifier = Modifier.size(24.dp))
                     }
                 }
             }
 
-            // Smart Recommendation Banner
-            if (scoreReport != null && scoreReport.actionableRecommendations.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgElevated)
-                        .border(1.dp, GoldAccent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                        .padding(12.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Info,
-                            contentDescription = null,
-                            tint = GoldAccent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = scoreReport.actionableRecommendations.first(),
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            Text(
-                text = "SECURITY OPERATIONS",
-                color = TextSecondary,
-                fontSize = 12.sp,
-                style = MaterialTheme.typography.labelMedium
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            val dashboardTiles = listOf(
-                Triple("Scan Apps", "Audit all installed APKs", Icons.Default.Apps to onScanAllAppsClick),
-                Triple("Scan File", "Pre-install APK & file check", Icons.Default.Description to onScanDocumentClick),
-                Triple("Scan Folder", "Audit tree with Zip Slip defense", Icons.Default.FolderSpecial to onScanDirectoryClick),
-                Triple("Device Posture", "Lock & encryption audit", Icons.Default.Security to onAuditPostureClick),
-                Triple("Privacy Audit", "Sensitive runtime permissions", Icons.Default.PrivacyTip to onPrivacyClick),
-                Triple("OEM Shield", "Background saver defense", Icons.Default.BatterySaver to onOEMShieldClick),
-                Triple("Quarantine Vault", "AES-GCM encrypted vault", Icons.Default.Lock to onQuarantineClick),
-                Triple("Scan History", "Audit log & reports", Icons.Default.History to onHistoryClick),
-                Triple("Smart Scan + Boost", "Health score & safe cleanup", Icons.Default.RocketLaunch to onRocketBoostClick),
-                Triple("Web & Scam Shield", "Phishing & link checker", Icons.Default.Language to onWebShieldClick),
-                Triple("Membership & Key", "Free / Premium license", Icons.Default.VerifiedUser to onLicenseClick),
-                Triple("Settings", "Protection preferences", Icons.Default.Settings to onSettingsClick),
-                Triple("Wi-Fi & Network", "Encryption & DNS check", Icons.Default.WifiLock to onWifiSecurityClick),
-                Triple("QR Security Scan", "Inspect QR links safely", Icons.Default.QrCodeScanner to onQrScannerClick),
-                Triple("Device Health", "Battery, RAM & scan pacing", Icons.Default.Speed to onPerformanceCenterClick)
-            )
-
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val columns = when {
-                    maxWidth >= 700.dp -> 4
-                    maxWidth >= 540.dp -> 3
-                    else -> 2
-                }
-                val rows = dashboardTiles.chunked(columns)
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rows.forEach { rowItems ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            rowItems.forEach { (title, subtitle, iconAndClick) ->
-                                ActionCard(
-                                    title = title,
-                                    subtitle = subtitle,
-                                    icon = iconAndClick.first,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = iconAndClick.second
-                                )
-                            }
-                            repeat(columns - rowItems.size) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Breakdown Dialog
-        if (showBreakdownDialog && scoreReport != null) {
-            AlertDialog(
-                onDismissRequest = { showBreakdownDialog = false },
-                containerColor = BgCard,
-                titleContentColor = GoldAccent,
-                textContentColor = TextPrimary,
-                title = {
-                    Text(
-                        text = "SECURITY SCORE FACTORS",
-                        fontSize = 16.sp,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                },
-                text = {
-                    Column(
+            AnimatedVisibility(visible = scoreReport != null && scoreReport.actionableRecommendations.isNotEmpty()) {
+                Column {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .verticalScroll(rememberScrollState())
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(BgElevated)
+                            .border(1.dp, GoldAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .padding(12.dp)
                     ) {
-                        Text(
-                            text = "Transparent scoring breakdown (Total: ${scoreReport.overallScore}/100)",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        for (factor in scoreReport.factors) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(factor.title, color = TextPrimary, fontSize = 13.sp)
-                                    Text(factor.explanation, color = TextSecondary, fontSize = 11.sp)
-                                }
-                                Text(
-                                    text = "${factor.earnedPoints}/${factor.maxPoints}",
-                                    color = if (factor.isOptimal) StatusSafe else GoldAccent,
-                                    fontSize = 13.sp
-                                )
-                            }
-                            HorizontalDivider(color = BorderSubtle, modifier = Modifier.padding(vertical = 4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Info, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = scoreReport?.actionableRecommendations?.firstOrNull() ?: "",
+                                color = TextPrimary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showBreakdownDialog = false }) {
-                        Text("OK", color = GoldAccent)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            // Core Protection (Unlimited Free)
+            SectionHeader("CORE ANTIVIRUS PROTECTION", "Unlimited & Free")
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolTile(
+                    title = "Folder Security",
+                    subtitle = "Scan directory & APKs",
+                    icon = Icons.Default.FolderOpen,
+                    badgeText = "FREE",
+                    badgeColor = StatusSafe,
+                    onClick = onScanDirectoryClick,
+                    modifier = Modifier.weight(1f)
+                )
+                ToolTile(
+                    title = "Quarantine Vault",
+                    subtitle = "Isolated threat files",
+                    icon = Icons.Default.DeleteSweep,
+                    badgeText = "FREE",
+                    badgeColor = StatusSafe,
+                    onClick = onQuarantineClick,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolTile(
+                    title = "Device Posture",
+                    subtitle = "OS & patch audit",
+                    icon = Icons.Default.VerifiedUser,
+                    badgeText = "FREE",
+                    badgeColor = StatusSafe,
+                    onClick = onAuditPostureClick,
+                    modifier = Modifier.weight(1f)
+                )
+                ToolTile(
+                    title = "Scan History",
+                    subtitle = "Reports & CSV/JSON",
+                    icon = Icons.Default.History,
+                    badgeText = "FREE",
+                    badgeColor = StatusSafe,
+                    onClick = onHistoryClick,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolTile(
+                    title = "Privacy Audit",
+                    subtitle = "Permission exposure",
+                    icon = Icons.Default.PrivacyTip,
+                    badgeText = "FREE",
+                    badgeColor = StatusSafe,
+                    onClick = onPrivacyClick,
+                    modifier = Modifier.weight(1f)
+                )
+                ToolTile(
+                    title = "Wi-Fi Security",
+                    subtitle = "DNS & network check",
+                    icon = Icons.Default.Wifi,
+                    badgeText = "FREE",
+                    badgeColor = StatusSafe,
+                    onClick = onWifiSecurityClick,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(22.dp))
+
+            // Premium Security Suite
+            SectionHeader(
+                title = "PREMIUM SECURITY SUITE",
+                tag = if (isPremium) "Unlocked" else "Upgrade Available"
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val premBadge = if (isPremium) "UNLOCKED" else "PREMIUM"
+            val premColor = if (isPremium) StatusSafe else GoldAccent
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolTile(
+                    title = "Web & Link Shield",
+                    subtitle = "DNS phishing defense",
+                    icon = Icons.Default.Public,
+                    badgeText = premBadge,
+                    badgeColor = premColor,
+                    onClick = onWebShieldClick,
+                    modifier = Modifier.weight(1f)
+                )
+                ToolTile(
+                    title = "QR Threat Scanner",
+                    subtitle = "Inspect QR payloads",
+                    icon = Icons.Default.QrCodeScanner,
+                    badgeText = premBadge,
+                    badgeColor = premColor,
+                    onClick = onQrScannerClick,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolTile(
+                    title = "OEM Background Shield",
+                    subtitle = "Vendor battery setup",
+                    icon = Icons.Default.BatteryChargingFull,
+                    badgeText = premBadge,
+                    badgeColor = premColor,
+                    onClick = onOEMShieldClick,
+                    modifier = Modifier.weight(1f)
+                )
+                ToolTile(
+                    title = "Rocket Boost",
+                    subtitle = "Memory optimization",
+                    icon = Icons.Default.RocketLaunch,
+                    badgeText = premBadge,
+                    badgeColor = premColor,
+                    onClick = onRocketBoostClick,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ToolTile(
+                    title = "Performance Center",
+                    subtitle = "RAM, storage & CPU",
+                    icon = Icons.Default.Speed,
+                    badgeText = premBadge,
+                    badgeColor = premColor,
+                    onClick = onPerformanceCenterClick,
+                    modifier = Modifier.weight(1f)
+                )
+                ToolTile(
+                    title = "Subscription Plans",
+                    subtitle = "₹99/mo • ₹1 7-day trial",
+                    icon = Icons.Default.Star,
+                    badgeText = "PLANS",
+                    badgeColor = GoldAccent,
+                    onClick = onLicenseClick,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+        }
+    }
+
+    if (showBreakdownDialog && scoreReport != null) {
+        AlertDialog(
+            onDismissRequest = { showBreakdownDialog = false },
+            containerColor = BgCard,
+            title = { Text("Security Score Breakdown", color = GoldAccent, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Overall Score: ${scoreReport.overallScore}/100 (${scoreReport.statusText})", color = TextPrimary, fontSize = 13.sp)
+                    scoreReport.actionableRecommendations.forEach { rec ->
+                        Text("• $rec", color = TextSecondary, fontSize = 12.sp)
                     }
                 }
-            )
+            },
+            confirmButton = {
+                TextButton(onClick = { showBreakdownDialog = false }) {
+                    Text("Close", color = GoldAccent)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TelemetryMiniCol(label: String, value: String, valueColor: Color) {
+    Column {
+        Text(label, color = TextSecondary, fontSize = 11.sp)
+        Text(value, color = valueColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String, tag: String) {
+    InkRevealBlock(animationsEnabled = true) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.6.sp)
+            Text(tag, color = GoldAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
         }
     }
 }
 
 @Composable
-fun ActionCard(
+private fun ToolTile(
     title: String,
     subtitle: String,
     icon: ImageVector,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    badgeText: String,
+    badgeColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier.border(1.dp, BorderSubtle, RoundedCornerShape(12.dp)),
-        shape = RoundedCornerShape(12.dp),
-        color = BgCard,
-        shadowElevation = 4.dp,
-        tonalElevation = 2.dp
+    Box(
+        modifier = modifier
+            .liquidGlass(shape = RoundedCornerShape(14.dp), accentBorder = BorderSubtle)
+            .bfxInteractive(animationsEnabled = true, shape = RoundedCornerShape(14.dp), onClick = onClick)
+            .padding(14.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Icon(
-                imageVector = icon,
-                contentDescription = title,
-                tint = GoldAccent,
-                modifier = Modifier.size(28.dp)
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = title,
-                color = TextPrimary,
-                fontSize = 14.sp,
-                style = MaterialTheme.typography.titleSmall
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = subtitle,
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(GoldAccent.copy(alpha = 0.12f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(icon, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(20.dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(badgeColor.copy(alpha = 0.14f))
+                        .border(1.dp, badgeColor.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(badgeText, color = badgeColor, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Column {
+                Text(title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = TextSecondary, fontSize = 11.sp)
+            }
         }
     }
 }

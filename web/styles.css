@@ -203,7 +203,12 @@ h3 { margin: 0 0 8px; color: var(--text); font-size: 17px; }
 .btn-ghost:hover:not(:disabled) { background: rgba(255, 255, 255, 0.09); color: var(--text); }
 .btn:disabled { opacity: 0.52; cursor: not-allowed; }
 
-.price-tag { font-size: 22px; font-weight: 800; color: var(--gold-bright); margin: 8px 0 6px; }
+.price-tag { font-size: 24px; font-weight: 800; color: var(--gold-bright); margin: 0; }
+.price-strike { font-size: 15px; color: var(--muted); text-decoration: line-through; }
+.price-row { display: flex; align-items: baseline; gap: 10px; margin: 10px 0 6px; flex-wrap: wrap; }
+.free-banner { margin-bottom: 18px; }
+.plans-scroll { display: grid; grid-template-columns: repeat(3, minmax(260px, 1fr)); gap: 18px; overflow-x: auto; padding-bottom: 6px; }
+.trial-banner { margin-top: 18px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; border-color: var(--border-gold); }
 .check-list { padding-left: 18px; color: var(--muted); margin: 12px 0 0; }
 .check-list li { margin-bottom: 6px; }
 .muted { color: var(--muted); }

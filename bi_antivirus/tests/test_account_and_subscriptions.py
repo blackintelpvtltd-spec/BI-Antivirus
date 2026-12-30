@@ -1033,11 +1033,23 @@ class AccountAndSubscriptionTests(unittest.TestCase):
 
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/subscriptions/plans", timeout=5) as r:
                 plans = json.loads(r.read().decode("utf-8"))["plans"]
+            by_id = {p["plan_id"]: p for p in plans}
+            self.assertEqual("₹149", by_id["premium_monthly"]["original_price_display"])
+            self.assertEqual("₹99", by_id["premium_monthly"]["price_display"])
+            self.assertEqual("1 month", by_id["premium_monthly"]["duration_label"])
+            self.assertEqual("₹399", by_id["premium_3_months"]["original_price_display"])
+            self.assertEqual("₹249", by_id["premium_3_months"]["price_display"])
+            self.assertEqual("3 months", by_id["premium_3_months"]["duration_label"])
+            self.assertEqual("₹799", by_id["premium_6_months"]["original_price_display"])
+            self.assertEqual("₹499", by_id["premium_6_months"]["price_display"])
+            self.assertEqual("6 months", by_id["premium_6_months"]["duration_label"])
+            self.assertEqual("₹1", by_id["premium_7day_trial"]["price_display"])
+            self.assertEqual("7 days", by_id["premium_7day_trial"]["duration_label"])
+            self.assertTrue(by_id["premium_7day_trial"]["is_paid_trial"])
             for p in plans:
                 if p["tier"] == "PREMIUM":
-                    self.assertFalse(p["pricing_confirmed"])
-                    self.assertIsNone(p["price_display"])
-                    self.assertIsNone(p["price_paise"])
+                    self.assertFalse(p["active"])
+                    self.assertFalse(p["checkout_enabled"])
         finally:
             srv.stop()
 
@@ -1271,6 +1283,56 @@ class AccountAndSubscriptionTests(unittest.TestCase):
                 os.environ.pop("BI_REQUIRE_POSTGRES", None)
             else:
                 os.environ["BI_REQUIRE_POSTGRES"] = prev
+
+    def test_email_otp_login_and_feature_based_entitlements(self):
+        import json
+        import urllib.error
+        import urllib.request
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "otp_ent_srv")
+        srv.backend.accounts.email_adapter = self.mock_email
+        port = srv.start()
+        try:
+            # 1. Passwordless Gmail/email OTP login creates Free account & returns session token
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/auth/email-otp/request",
+                data=json.dumps({"email": "gmailuser@gmail.com"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(200, r.status)
+            otp = self.mock_email.sent_messages[-1]["otp_code"]
+
+            vreq = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/auth/email-otp/verify",
+                data=json.dumps({"email": "gmailuser@gmail.com", "otp_code": otp}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(vreq, timeout=5) as r:
+                vdata = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(vdata["verified"])
+            tok = vdata["session_token"]
+            self.assertEqual("FREE", vdata["subscription"]["tier"])
+
+            # 2. Unauthenticated entitlement check -> 401
+            with self.assertRaises(urllib.error.HTTPError) as unauth:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/entitlements?feature_id=web_shield", timeout=5)
+            self.assertEqual(401, unauth.exception.code)
+
+            # 3. Free user: Core AV & Privacy/Wi-Fi allowed; Premium-only features blocked
+            for fid, expected_allowed in (("core_app_scan", True), ("privacy_audit", True), ("wifi_security", True), ("web_shield", False), ("qr_scanner", False), ("rocket_boost", False)):
+                ereq = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/v1/entitlements?feature_id={fid}",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                with urllib.request.urlopen(ereq, timeout=5) as r:
+                    ed = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(expected_allowed, ed["allowed"], msg=f"feature={fid}")
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

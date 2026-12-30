@@ -47,7 +47,19 @@ data class SubscriptionPlanInfo(
     val active: Boolean,
     val pricingConfirmed: Boolean,
     val priceDisplay: String?,
-    val billingPeriod: String?
+    val billingPeriod: String?,
+    val originalPriceDisplay: String? = null,
+    val durationLabel: String? = null,
+    val isPaidTrial: Boolean = false,
+    val checkoutEnabled: Boolean = false
+)
+
+data class FeatureEntitlementResult(
+    val allowed: Boolean,
+    val requiresPremium: Boolean,
+    val featureId: String,
+    val tier: String = "FREE",
+    val reason: String = ""
 )
 
 data class SubscriptionStateResult(
@@ -131,6 +143,26 @@ class AccountManager(
         const val LOGIN_LOCKOUT_MS = 5 * 60 * 1000L
 
         private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$")
+
+        val CORE_FREE_FEATURES = setOf(
+            "core_app_scan",
+            "core_file_scan",
+            "core_folder_scan",
+            "core_quarantine",
+            "posture_audit",
+            "scan_history"
+        )
+        val ADDITIONAL_FREE_FEATURES = setOf(
+            "privacy_audit",
+            "wifi_security"
+        )
+        val PREMIUM_ONLY_FEATURES = setOf(
+            "web_shield",
+            "qr_scanner",
+            "oem_shield",
+            "rocket_boost",
+            "performance_center"
+        )
 
         private const val KEY_EMAIL = "acc_email"
         private const val KEY_DISPLAY_NAME = "acc_display_name"
@@ -800,6 +832,126 @@ class AccountManager(
             limitReached = limitReached,
             resetInSeconds = json.optInt("reset_in_seconds", 0),
             message = json.optString("error", "")
+        )
+    }
+
+    /**
+     * Passwordless Gmail/Email OTP Sign-In (Request 6-digit OTP).
+     * Never logs or exposes OTPs; preserves existing accounts.
+     */
+    fun requestEmailOtpLogin(email: String): AuthActionResult {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        if (!EMAIL_REGEX.matches(cleanEmail)) {
+            return AuthActionResult(false, "Please enter a valid Gmail or email address.")
+        }
+        val baseUrl = getBackendBaseUrl()
+        if (baseUrl.isNotBlank()) {
+            val body = JSONObject().put("email", cleanEmail)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/email-otp/request", body)
+            if (code in 200..299 && json.optBoolean("success", true)) {
+                return AuthActionResult(
+                    success = true,
+                    message = json.optString("message", "6-digit verification code sent to $cleanEmail."),
+                    requiresEmailVerification = true
+                )
+            }
+            val err = json.optString("error", json.optString("message", "Unable to send OTP right now."))
+            return AuthActionResult(false, err)
+        }
+        // Local QA fallback only when no backend URL is configured
+        val existingEmail = getStr(KEY_EMAIL)
+        if (existingEmail != cleanEmail) {
+            val salt = randomHex(16)
+            putStr(KEY_EMAIL, cleanEmail)
+            putStr(KEY_PW_SALT, salt)
+            putStr(KEY_PW_HASH, pbkdf2(randomHex(24), salt))
+            putBool(KEY_EMAIL_VERIFIED, false)
+        }
+        val dispatch = sendOtp(cleanEmail, purpose = "verify_email")
+        return AuthActionResult(
+            success = dispatch.success,
+            message = dispatch.message,
+            requiresEmailVerification = dispatch.success,
+            qaTestOtp = dispatch.qaTestOtp
+        )
+    }
+
+    /**
+     * Passwordless Gmail/Email OTP Sign-In (Verify 6-digit OTP and create authenticated session).
+     */
+    fun verifyEmailOtpLogin(email: String, otpCode: String): AuthActionResult {
+        val cleanEmail = email.trim().lowercase(Locale.ROOT)
+        val cleanOtp = otpCode.trim()
+        if (!cleanOtp.all { it.isDigit() } || cleanOtp.length != 6) {
+            return AuthActionResult(false, "Enter the 6-digit verification code.")
+        }
+        val baseUrl = getBackendBaseUrl()
+        if (baseUrl.isNotBlank()) {
+            val body = JSONObject()
+                .put("email", cleanEmail)
+                .put("otp_code", cleanOtp)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/email-otp/verify", body)
+            if (code in 200..299 && json.optBoolean("verified", false)) {
+                val tok = json.optString("session_token", "")
+                if (tok.isNotBlank()) putStr(KEY_REMOTE_SESSION_TOKEN, tok)
+                val uObj = json.optJSONObject("user")
+                val sObj = json.optJSONObject("subscription")
+                putStr(KEY_EMAIL, uObj?.optString("email", cleanEmail) ?: cleanEmail)
+                putStr(KEY_DISPLAY_NAME, uObj?.optString("display_name", "") ?: "")
+                putBool(KEY_EMAIL_VERIFIED, true)
+                putBool(KEY_SIGNED_IN, true)
+                putStr(KEY_PLAN_TIER, sObj?.optString("tier", "FREE") ?: "FREE")
+                return AuthActionResult(true, "Email verified. Welcome to BI Antivirus.")
+            }
+            return AuthActionResult(false, json.optString("error", "Verification failed."))
+        }
+        val res = verifyOtp(cleanEmail, cleanOtp, purpose = "verify_email")
+        if (res.success) {
+            putBool(KEY_SIGNED_IN, true)
+        }
+        return res
+    }
+
+    /**
+     * Centralized feature-based Free vs. Premium entitlement check.
+     * Core antivirus features are ALWAYS unlimited and free.
+     */
+    fun checkFeatureAccessLocal(featureId: String, isPremiumActive: Boolean): FeatureEntitlementResult {
+        val fid = featureId.trim().lowercase(Locale.ROOT)
+        val isFreeFeature = fid in CORE_FREE_FEATURES || fid in ADDITIONAL_FREE_FEATURES || fid !in PREMIUM_ONLY_FEATURES
+        val allowed = isPremiumActive || isFreeFeature
+        return FeatureEntitlementResult(
+            allowed = allowed,
+            requiresPremium = !isFreeFeature,
+            featureId = fid,
+            tier = if (isPremiumActive) "PREMIUM" else "FREE",
+            reason = if (allowed) "" else "Upgrade to BI Antivirus Premium to unlock this feature."
+        )
+    }
+
+    fun fetchFeatureEntitlements(featureId: String? = null): FeatureEntitlementResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        val localPrem = getStr(KEY_PLAN_TIER).equals("PREMIUM", ignoreCase = true)
+        val fid = featureId?.trim()?.lowercase(Locale.ROOT) ?: ""
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return checkFeatureAccessLocal(fid, localPrem)
+        }
+        val query = if (fid.isNotBlank()) "?feature_id=$fid" else ""
+        val (code, json) = httpJsonRequest("GET", "/api/v1/entitlements$query", bearerToken = tok)
+        if (code !in 200..299) {
+            return checkFeatureAccessLocal(fid, localPrem)
+        }
+        val tier = json.optString("tier", "FREE")
+        putStr(KEY_PLAN_TIER, tier)
+        if (fid.isBlank()) {
+            return FeatureEntitlementResult(allowed = true, requiresPremium = false, featureId = "", tier = tier)
+        }
+        return FeatureEntitlementResult(
+            allowed = json.optBoolean("allowed", false),
+            requiresPremium = json.optBoolean("requires_premium", true),
+            featureId = fid,
+            tier = tier,
+            reason = json.optString("reason", "")
         )
     }
 

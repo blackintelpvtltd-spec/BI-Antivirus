@@ -182,42 +182,70 @@
     <section id="plans" class="section section-alt">
       <div class="container">
         <div class="section-head">
-          <p class="eyebrow">TRANSPARENT ENTITLEMENTS</p>
+          <p class="eyebrow">FEATURE-BASED ENTITLEMENTS</p>
           <h2>Free &amp; Premium Plans</h2>
-          <p class="muted">Commercial pricing is not yet published and live payment checkout remains disabled pending owner confirmation.</p>
+          <p class="muted">Core antivirus scanning, quarantine, privacy audit, and Wi-Fi security remain unlimited on Free. Payment checkout is disabled pending activation (<code>BI_PAYMENTS_LIVE_ENABLED=0</code>, AutoPay off).</p>
         </div>
-        <div class="grid-2">
-          <article class="card plan-card">
+
+        <div class="card plan-card free-banner">
+          <div class="plan-top">
+            <span class="badge badge-safe">Active Default</span>
+            <h3>BI Antivirus Free Plan — ₹0</h3>
+          </div>
+          <p class="muted small">Unlimited App Integrity, File/APK &amp; Folder Malware Scans, Quarantine Vault, Device Posture, Privacy Exposure Audit &amp; Wi-Fi Security.</p>
+        </div>
+
+        <div class="plans-scroll" aria-label="Premium Subscription Plans">
+          <article class="card plan-card card-gold">
             <div class="plan-top">
-              <span class="badge badge-safe">Active Default</span>
-              <h3>BI Antivirus Free Plan</h3>
+              <span class="badge badge-gold">Plan A • 1 Month</span>
+              <h3>Monthly Premium</h3>
             </div>
-            <p class="price-tag">Free</p>
-            <p class="muted small">Assigned automatically to every registered account.</p>
+            <p class="price-row"><span class="price-strike">₹149</span> <span class="price-tag">₹99</span> <span class="muted small">/ 1 month</span></p>
             <ul class="check-list">
-              <li>Unlimited Core App, File/APK &amp; Folder Malware Scans</li>
-              <li>Unlimited Quarantine Vault &amp; Essential Threat Alerts</li>
-              <li>5 daily runs of Advanced Security Tools (resets 00:00 UTC)</li>
-              <li>Guest browsing supported for public overview &amp; plans</li>
+              <li>Web &amp; Link Shield + QR Threat Scanner</li>
+              <li>OEM Background Shield + Rocket Boost</li>
+              <li>Performance Center + Unlimited Core AV</li>
             </ul>
-            <a href="#account" class="btn btn-outline">Create Free Account</a>
+            <button type="button" class="btn btn-outline" disabled>Checkout Disabled (BI_PAYMENTS_LIVE_ENABLED=0)</button>
           </article>
 
           <article class="card plan-card card-gold">
             <div class="plan-top">
-              <span class="badge badge-gold">Pending Approval</span>
-              <h3>BI Antivirus Premium</h3>
+              <span class="badge badge-gold">Plan B • 3 Months</span>
+              <h3>3 Months Premium</h3>
             </div>
-            <p id="premium-price-label" class="price-tag">Pricing Pending Owner Confirmation</p>
-            <p class="muted small">Razorpay (Primary) &amp; Cashfree (Backup) architecture ready; AutoPay disabled.</p>
+            <p class="price-row"><span class="price-strike">₹399</span> <span class="price-tag">₹249</span> <span class="muted small">/ 3 months</span></p>
             <ul class="check-list">
-              <li>Unlimited Advanced Security Features &amp; Deep Inspection</li>
-              <li>Ad-Free Experience &amp; Priority Signed Threat Intelligence</li>
-              <li>Server-side signature &amp; webhook verification architecture</li>
-              <li>No charges active — checkout disabled until approval</li>
+              <li>All Premium Security &amp; Optimization Modules</li>
+              <li>Priority Signed Threat Intelligence</li>
+              <li>No automatic renewal activated</li>
             </ul>
-            <button type="button" class="btn btn-outline" disabled>Checkout Disabled (Pending Approval)</button>
+            <button type="button" class="btn btn-outline" disabled>Checkout Disabled (BI_PAYMENTS_LIVE_ENABLED=0)</button>
           </article>
+
+          <article class="card plan-card card-gold">
+            <div class="plan-top">
+              <span class="badge badge-gold">Plan C • 6 Months</span>
+              <h3>6 Months Premium</h3>
+            </div>
+            <p class="price-row"><span class="price-strike">₹799</span> <span class="price-tag">₹499</span> <span class="muted small">/ 6 months</span></p>
+            <ul class="check-list">
+              <li>All Premium Security &amp; Optimization Modules</li>
+              <li>Priority Signed Threat Intelligence</li>
+              <li>No automatic renewal activated</li>
+            </ul>
+            <button type="button" class="btn btn-outline" disabled>Checkout Disabled (BI_PAYMENTS_LIVE_ENABLED=0)</button>
+          </article>
+        </div>
+
+        <div class="card trial-banner">
+          <div>
+            <span class="badge badge-gold">7-Day Paid Trial</span>
+            <h3>₹1 for 7 Days</h3>
+            <p class="muted small">Paid 7-day trial (not a ₹0 free trial). Razorpay (Primary) &amp; Cashfree (Backup) remain disabled pending owner activation.</p>
+          </div>
+          <button type="button" class="btn btn-outline" disabled>₹1 Trial Disabled</button>
         </div>
       </div>
     </section>

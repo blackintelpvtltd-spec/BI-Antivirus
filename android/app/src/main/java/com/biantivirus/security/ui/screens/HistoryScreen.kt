@@ -39,6 +39,7 @@ fun formatHumanFileSize(bytes: Long): String {
 fun HistoryScreen(
     scans: List<ScanResult>,
     sessions: List<ScanSessionRecord> = emptyList(),
+    isClearing: Boolean = false,
     onClearHistoryClick: () -> Unit,
     onBackClick: () -> Unit
 ) {
@@ -97,8 +98,8 @@ fun HistoryScreen(
                     )
                 }
                 if (scans.isNotEmpty() || sessions.isNotEmpty()) {
-                    IconButton(onClick = { showClearConfirm = true }) {
-                        Icon(Icons.Default.DeleteSweep, contentDescription = "Clear History", tint = TextSecondary)
+                    IconButton(enabled = !isClearing, onClick = { showClearConfirm = true }) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = "Clear History", tint = if (isClearing) TextMuted else GoldAccent)
                     }
                 }
             }
@@ -298,20 +299,21 @@ fun HistoryScreen(
                 title = { Text("Clear Scan History?", fontSize = 16.sp) },
                 text = {
                     Text(
-                        "This permanently removes all recorded scan sessions and file scan logs from this device.",
+                        "This permanently removes all recorded scan sessions and file scan logs from this device. Your account, subscription, quarantine vault, and security audit logs remain untouched.",
                         fontSize = 13.sp,
                         color = TextSecondary
                     )
                 },
                 confirmButton = {
                     Button(
+                        enabled = !isClearing,
                         onClick = {
                             showClearConfirm = false
                             onClearHistoryClick()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = StatusDanger, contentColor = TextPrimary)
                     ) {
-                        Text("Clear All", fontSize = 12.sp)
+                        Text(if (isClearing) "Clearing..." else "Clear All", fontSize = 12.sp)
                     }
                 },
                 dismissButton = {

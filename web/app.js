@@ -246,9 +246,10 @@
         healthPill.textContent = "Offline";
       }
       if (plans.ok && Array.isArray(plans.data.plans)) {
+        const premEl = document.getElementById("premium-price-label");
         const prem = plans.data.plans.find((p) => p.tier === "PREMIUM");
-        if (prem && !prem.pricing_confirmed) {
-          document.getElementById("premium-price-label").textContent = "Pricing Pending Owner Confirmation";
+        if (premEl && prem && prem.price_display) {
+          premEl.textContent = prem.price_display;
         }
       }
     } catch {
