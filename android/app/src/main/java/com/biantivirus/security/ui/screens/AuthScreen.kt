@@ -508,11 +508,22 @@ fun AuthScreen(
                     }
                 }
 
-                if (!isMandatoryGate && onSkipAsGuest != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    TextButton(onClick = onSkipAsGuest, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                        Text("Return to Dashboard", color = TextSecondary, fontSize = 12.sp)
+                if (onSkipAsGuest != null) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    OutlinedButton(
+                        onClick = onSkipAsGuest,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    ) {
+                        Text("Continue as Guest", color = GoldAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Explore dashboard & plans in Read-Only mode. Login required for scans.",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
                 }
             }
         }

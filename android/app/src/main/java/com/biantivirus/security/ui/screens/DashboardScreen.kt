@@ -62,7 +62,8 @@ fun DashboardScreen(
     val scrollState = rememberScrollState()
     var showBreakdownDialog by remember { mutableStateOf(false) }
 
-    val isPremium = licenseSummary?.isPremium ?: false
+    val isGuest = accountState?.isGuest == true || accountState?.isSignedIn != true
+    val isPremium = !isGuest && (licenseSummary?.isPremium ?: false)
     val hasRealScore = scoreReport != null
     val score = scoreReport?.overallScore ?: 0
     val statusText = scoreReport?.statusText ?: "READY"
@@ -124,14 +125,36 @@ fun DashboardScreen(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(if (isPremium) StatusSafe.copy(alpha = 0.16f) else GoldAccent.copy(alpha = 0.14f))
-                            .border(1.dp, if (isPremium) StatusSafe else GoldAccent, RoundedCornerShape(999.dp))
-                            .clickable { onLicenseClick() }
+                            .background(
+                                when {
+                                    isGuest -> BgCard
+                                    isPremium -> StatusSafe.copy(alpha = 0.16f)
+                                    else -> GoldAccent.copy(alpha = 0.14f)
+                                }
+                            )
+                            .border(
+                                1.dp,
+                                when {
+                                    isGuest -> TextSecondary
+                                    isPremium -> StatusSafe
+                                    else -> GoldAccent
+                                },
+                                RoundedCornerShape(999.dp)
+                            )
+                            .clickable { if (isGuest) onAccountClick() else onLicenseClick() }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = if (isPremium) "PREMIUM" else "FREE PLAN",
-                            color = if (isPremium) StatusSafe else GoldAccent,
+                            text = when {
+                                isGuest -> "GUEST • READ ONLY"
+                                isPremium -> "PREMIUM"
+                                else -> "FREE PLAN"
+                            },
+                            color = when {
+                                isGuest -> GoldAccent
+                                isPremium -> StatusSafe
+                                else -> GoldAccent
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -275,13 +298,20 @@ fun DashboardScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = accountState?.email?.takeIf { it.isNotBlank() } ?: "Account Not Signed In",
+                                text = when {
+                                    accountState?.isSignedIn == true -> accountState.email ?: "Signed In"
+                                    else -> "Guest — Read Only"
+                                },
                                 color = TextPrimary,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "${accountState?.activePlanName ?: "BI Antivirus Free Plan"} • Core Antivirus Unlimited",
+                                text = if (accountState?.isSignedIn == true) {
+                                    "${accountState.activePlanName} • Core Antivirus Unlimited"
+                                } else {
+                                    "Preview mode • Tap to Sign In or Create Free Account"
+                                },
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )

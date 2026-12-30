@@ -418,4 +418,33 @@ class AccountAndOtpTest {
         assertTrue(webFree.requiresPremium)
         assertTrue(mgr.checkFeatureAccessLocal("web_shield", isPremiumActive = true).allowed)
     }
+
+    @Test
+    fun `guest read-only mode restricts protected operations and resets cleanly on logout`() {
+        val mgr = AccountManager(context = null, backendUrlOverride = "")
+
+        val guestState = mgr.getUiState(isGuestMode = true)
+        assertFalse(guestState.isSignedIn)
+        assertTrue(guestState.isGuest)
+        assertEquals("Guest — Read Only", guestState.activePlanName)
+        assertEquals(Edition.FREE, guestState.edition)
+        assertFalse(mgr.canExecuteProtectedOperation())
+        assertTrue("DASHBOARD" in AccountManager.GUEST_ALLOWED_SCREENS)
+        assertTrue("LICENSE" in AccountManager.GUEST_ALLOWED_SCREENS)
+        assertFalse("SCANNER" in AccountManager.GUEST_ALLOWED_SCREENS)
+        assertFalse("QUARANTINE" in AccountManager.GUEST_ALLOWED_SCREENS)
+
+        // Authenticate via OTP -> protected operations allowed
+        val reqRes = mgr.requestEmailOtpLogin("guest2user@gmail.com")
+        assertTrue(reqRes.success)
+        assertTrue(mgr.verifyEmailOtpLogin("guest2user@gmail.com", reqRes.qaTestOtp!!).success)
+        assertTrue(mgr.canExecuteProtectedOperation())
+        assertFalse(mgr.getUiState(isGuestMode = false).isGuest)
+
+        // Logout -> resets to restricted unauthenticated state
+        mgr.logout()
+        assertFalse(mgr.isSignedIn())
+        assertFalse(mgr.canExecuteProtectedOperation())
+        assertFalse(mgr.getUiState(isGuestMode = false).isSignedIn)
+    }
 }

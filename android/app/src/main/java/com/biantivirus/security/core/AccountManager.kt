@@ -16,6 +16,7 @@ import javax.crypto.spec.PBEKeySpec
 
 data class AccountUiState(
     val isSignedIn: Boolean = false,
+    val isGuest: Boolean = false,
     val email: String? = null,
     val displayName: String = "",
     val emailVerified: Boolean = false,
@@ -143,6 +144,7 @@ class AccountManager(
         const val LOGIN_LOCKOUT_MS = 5 * 60 * 1000L
 
         private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$")
+        val GUEST_ALLOWED_SCREENS = setOf("DASHBOARD", "LICENSE", "AUTH")
 
         val CORE_FREE_FEATURES = setOf(
             "core_app_scan",
@@ -265,24 +267,36 @@ class AccountManager(
         return true
     }
 
-    fun getUiState(licenseSummary: LicenseStatusSummary? = null): AccountUiState {
+    fun getUiState(licenseSummary: LicenseStatusSummary? = null, isGuestMode: Boolean = false): AccountUiState {
         val signedIn = getBool(KEY_SIGNED_IN, false)
         val email = getStr(KEY_EMAIL).ifBlank { null }
+        val authenticated = signedIn && email != null
         val storedTier = getStr(KEY_PLAN_TIER, Edition.FREE.name)
-        val edition = if (licenseSummary?.isPremium == true || storedTier == Edition.PREMIUM.name) Edition.PREMIUM else Edition.FREE
-        val planName = if (edition == Edition.PREMIUM) "BI Antivirus Premium" else "BI Antivirus Free Plan"
+        val edition = if (authenticated && (licenseSummary?.isPremium == true || storedTier == Edition.PREMIUM.name)) {
+            Edition.PREMIUM
+        } else {
+            Edition.FREE
+        }
+        val planName = when {
+            !authenticated && isGuestMode -> "Guest — Read Only"
+            edition == Edition.PREMIUM -> "BI Antivirus Premium"
+            else -> "BI Antivirus Free Plan"
+        }
         val backendUrl = getBackendBaseUrl()
         return AccountUiState(
-            isSignedIn = signedIn && email != null,
-            email = if (signedIn) email else null,
-            displayName = if (signedIn) getStr(KEY_DISPLAY_NAME) else "",
-            emailVerified = getBool(KEY_EMAIL_VERIFIED, false),
+            isSignedIn = authenticated,
+            isGuest = !authenticated && isGuestMode,
+            email = if (authenticated) email else null,
+            displayName = if (authenticated) getStr(KEY_DISPLAY_NAME) else if (isGuestMode) "Guest" else "",
+            emailVerified = authenticated && getBool(KEY_EMAIL_VERIFIED, false),
             activePlanName = planName,
             edition = edition,
             isLocalQaMode = backendUrl.isBlank(),
             backendConfigured = backendUrl.isNotBlank()
         )
     }
+
+    fun canExecuteProtectedOperation(): Boolean = isSignedIn() && !getStr(KEY_EMAIL).isBlank()
 
     private fun httpJsonRequest(
         method: String,

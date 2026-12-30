@@ -1334,6 +1334,56 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_guest_requests_rejected_on_all_protected_endpoints(self):
+        import json
+        import urllib.error
+        import urllib.request
+        from bi_antivirus.backend.production_server import create_production_server
+
+        srv = create_production_server(host="127.0.0.1", port=0, backend_dir=self.tmp_path / "guest_srv")
+        port = srv.start()
+        try:
+            # Public read-only endpoints succeed for guests
+            for pub in ("/api/v1/health", "/api/v1/subscriptions/plans"):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{pub}", timeout=5) as r:
+                    self.assertEqual(200, r.status)
+
+            # Protected GET endpoints reject guest / invalid tokens with 401/403
+            for ep in (
+                "/api/v1/auth/session",
+                "/api/v1/user/dashboard",
+                "/api/v1/entitlements?feature_id=core_app_scan",
+                "/api/v1/usage/status",
+                "/api/v1/subscriptions/status",
+                "/api/v1/payments/history",
+                "/api/v1/account/profile",
+                "/api/v1/admin/overview",
+            ):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{ep}",
+                    headers={"Authorization": "Bearer guest"},
+                )
+                with self.assertRaises(urllib.error.HTTPError, msg=f"GET {ep}") as err:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertIn(err.exception.code, (400, 401, 403))
+
+            # Protected POST endpoints reject guest tokens with 401/403
+            for ep, payload in (
+                ("/api/v1/usage/consume", {"feature_id": "web_shield"}),
+                ("/api/v1/subscriptions/cancel", {}),
+            ):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{ep}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer guest"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError, msg=f"POST {ep}") as err:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertIn(err.exception.code, (400, 401, 403))
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

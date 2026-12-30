@@ -43,7 +43,9 @@ fun LicenseScreen(
     onActivateKey: (String) -> Pair<Boolean, String>,
     onDeactivate: () -> Unit,
     onBackClick: () -> Unit,
-    accountManager: AccountManager? = null
+    accountManager: AccountManager? = null,
+    isGuest: Boolean = false,
+    onRequireAuthClick: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     var keyInput by remember { mutableStateOf("") }
@@ -308,15 +310,19 @@ fun LicenseScreen(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = {
-                                val (ok, msg) = onActivateKey(keyInput)
-                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                if (ok) keyInput = ""
+                                if (isGuest) {
+                                    onRequireAuthClick()
+                                } else {
+                                    val (ok, msg) = onActivateKey(keyInput)
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    if (ok) keyInput = ""
+                                }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Activate Key", fontSize = 13.sp)
+                            Text(if (isGuest) "Sign In to Activate" else "Activate Key", fontSize = 13.sp)
                         }
                         if (isPremium) {
                             OutlinedButton(

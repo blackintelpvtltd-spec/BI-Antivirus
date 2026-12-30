@@ -88,6 +88,8 @@ class MainActivity : FragmentActivity() {
     private var pendingProtectedAction: (() -> Unit)? = null
     private var pendingFeatureLabel by mutableStateOf<String?>(null)
     private var showGuestAuthPrompt by mutableStateOf(false)
+    private var isGuestMode by mutableStateOf(false)
+    private var guestAuthReturnScreen by mutableStateOf<CurrentScreen?>(null)
     private var dailyLimitStatus by mutableStateOf<com.biantivirus.security.core.UsageLimitStatus?>(null)
     private var premiumUpgradeFeature by mutableStateOf<String?>(null)
     private var historyScans by mutableStateOf<List<com.biantivirus.security.model.ScanResult>>(emptyList())
@@ -111,13 +113,11 @@ class MainActivity : FragmentActivity() {
         featureId: String,
         action: () -> Unit
     ) {
-        if (!accountManager.isSignedIn()) {
-            pendingProtectedAction = action
+        if (!accountManager.canExecuteProtectedOperation()) {
+            pendingProtectedAction = null
             pendingFeatureLabel = featureLabel
-            authInitialMode = "OTP_LOGIN"
-            authPromptReason = "Sign in with your Gmail/email OTP to use $featureLabel."
-            isFirstLaunchAuthPending = true
-            navigateTo(CurrentScreen.AUTH)
+            guestAuthReturnScreen = currentScreen
+            showGuestAuthPrompt = true
             return
         }
         val fid = featureId.lowercase()
@@ -523,9 +523,11 @@ class MainActivity : FragmentActivity() {
                             }
                         },
                         onAuditPostureClick = {
-                            currentPosture = postureAuditor.auditPosture()
-                            refreshSecurityScore()
-                            navigateTo(CurrentScreen.POSTURE)
+                            requireProtectedFeature("Device Posture Audit", consumesFreeQuota = false, featureId = "posture_audit") {
+                                currentPosture = postureAuditor.auditPosture()
+                                refreshSecurityScore()
+                                navigateTo(CurrentScreen.POSTURE)
+                            }
                         },
                         onPrivacyClick = {
                             requireProtectedFeature("Privacy Exposure Audit", consumesFreeQuota = false, featureId = "privacy_audit") {
@@ -546,14 +548,20 @@ class MainActivity : FragmentActivity() {
                             }
                         },
                         onHistoryClick = {
-                            refreshHistoryState()
-                            navigateTo(CurrentScreen.HISTORY)
+                            requireProtectedFeature("Scan History", consumesFreeQuota = false, featureId = "scan_history") {
+                                refreshHistoryState()
+                                navigateTo(CurrentScreen.HISTORY)
+                            }
                         },
                         onLicenseClick = {
                             licenseSummary = app.licenseManager.getStatusSummary()
                             navigateTo(CurrentScreen.LICENSE)
                         },
-                        onSettingsClick = { navigateTo(CurrentScreen.SETTINGS) },
+                        onSettingsClick = {
+                            requireProtectedFeature("Security Settings", consumesFreeQuota = false, featureId = "security_settings") {
+                                navigateTo(CurrentScreen.SETTINGS)
+                            }
+                        },
                         onWebShieldClick = {
                             requireProtectedFeature("Web & Link Shield", consumesFreeQuota = true, featureId = "web_shield") {
                                 navigateTo(CurrentScreen.WEB_SHIELD)
@@ -593,25 +601,40 @@ class MainActivity : FragmentActivity() {
 
                     CurrentScreen.AUTH -> com.biantivirus.security.ui.screens.AuthScreen(
                         accountManager = accountManager,
-                        accountState = accountUiState ?: accountManager.getUiState(licenseSummary),
+                        accountState = accountUiState ?: accountManager.getUiState(licenseSummary, isGuestMode = isGuestMode),
                         initialMode = authInitialMode,
                         promptReason = authPromptReason,
                         isMandatoryGate = isFirstLaunchAuthPending && !accountManager.isSignedIn(),
-                        onSkipAsGuest = null,
+                        onSkipAsGuest = if (!accountManager.isSignedIn()) {
+                            {
+                                isGuestMode = true
+                                isFirstLaunchAuthPending = false
+                                authPromptReason = null
+                                pendingProtectedAction = null
+                                accountUiState = accountManager.getUiState(licenseSummary, isGuestMode = true)
+                                navigationStack.clear()
+                                currentScreen = CurrentScreen.DASHBOARD
+                            }
+                        } else null,
                         onStateChanged = {
-                            accountUiState = accountManager.getUiState(licenseSummary)
                             if (accountManager.isSignedIn()) {
+                                isGuestMode = false
                                 app.preferencesManager.isFirstRunCompleted = true
                                 isFirstLaunchAuthPending = false
                                 authPromptReason = null
-                                val deferred = pendingProtectedAction
                                 pendingProtectedAction = null
+                                accountUiState = accountManager.getUiState(licenseSummary, isGuestMode = false)
+                                val targetReturn = guestAuthReturnScreen ?: CurrentScreen.DASHBOARD
+                                guestAuthReturnScreen = null
                                 navigationStack.clear()
-                                currentScreen = CurrentScreen.DASHBOARD
-                                deferred?.invoke()
+                                currentScreen = targetReturn
                             } else {
+                                isGuestMode = false
+                                guestAuthReturnScreen = null
+                                pendingProtectedAction = null
                                 isFirstLaunchAuthPending = true
                                 authInitialMode = "OTP_LOGIN"
+                                accountUiState = accountManager.getUiState(licenseSummary, isGuestMode = false)
                                 navigationStack.clear()
                                 currentScreen = CurrentScreen.AUTH
                             }
@@ -906,14 +929,26 @@ class MainActivity : FragmentActivity() {
                         val summary = licenseSummary ?: app.licenseManager.getStatusSummary()
                         LicenseScreen(
                             status = summary,
+                            isGuest = !accountManager.canExecuteProtectedOperation(),
+                            onRequireAuthClick = {
+                                pendingFeatureLabel = "License Activation"
+                                guestAuthReturnScreen = CurrentScreen.LICENSE
+                                showGuestAuthPrompt = true
+                            },
                             onActivateKey = { key ->
-                                val res = app.licenseManager.activate(key)
-                                licenseSummary = app.licenseManager.getStatusSummary()
-                                res
+                                if (!accountManager.canExecuteProtectedOperation()) {
+                                    false to "Login or create an account to use this feature."
+                                } else {
+                                    val res = app.licenseManager.activate(key)
+                                    licenseSummary = app.licenseManager.getStatusSummary()
+                                    res
+                                }
                             },
                             onDeactivate = {
-                                app.licenseManager.deactivate()
-                                licenseSummary = app.licenseManager.getStatusSummary()
+                                if (accountManager.canExecuteProtectedOperation()) {
+                                    app.licenseManager.deactivate()
+                                    licenseSummary = app.licenseManager.getStatusSummary()
+                                }
                             },
                             onBackClick = { navigateBack() }
                         )
@@ -985,9 +1020,8 @@ class MainActivity : FragmentActivity() {
                 }
                 }
 
-                // Guest Mode: Login / Sign Up Required Dialog
+                // Guest Mode: Login / Register Required Dialog
                 if (showGuestAuthPrompt) {
-                    val feat = pendingFeatureLabel ?: "this feature"
                     AlertDialog(
                         onDismissRequest = {
                             showGuestAuthPrompt = false
@@ -996,16 +1030,16 @@ class MainActivity : FragmentActivity() {
                         containerColor = com.biantivirus.security.ui.theme.BgCard,
                         titleContentColor = com.biantivirus.security.ui.theme.GoldAccent,
                         textContentColor = com.biantivirus.security.ui.theme.TextPrimary,
-                        title = { Text("Login Required") },
+                        title = { Text("Account Required") },
                         text = {
-                            Text("Sign in or create your free BI Antivirus account to use this feature. ($feat)")
+                            Text("Login or create an account to use this feature.")
                         },
                         confirmButton = {
                             Button(
                                 onClick = {
                                     showGuestAuthPrompt = false
-                                    authInitialMode = "LOGIN"
-                                    authPromptReason = "Login required to continue to $feat."
+                                    authInitialMode = "OTP_LOGIN"
+                                    authPromptReason = "Login or create an account to use this feature."
                                     navigateTo(CurrentScreen.AUTH)
                                 },
                                 colors = ButtonDefaults.buttonColors(
@@ -1013,7 +1047,7 @@ class MainActivity : FragmentActivity() {
                                     contentColor = com.biantivirus.security.ui.theme.BgDarkest
                                 )
                             ) {
-                                Text("Log In")
+                                Text("Login")
                             }
                         },
                         dismissButton = {
@@ -1021,10 +1055,10 @@ class MainActivity : FragmentActivity() {
                                 TextButton(onClick = {
                                     showGuestAuthPrompt = false
                                     authInitialMode = "REGISTER"
-                                    authPromptReason = "Create a free account to unlock $feat."
+                                    authPromptReason = "Login or create an account to use this feature."
                                     navigateTo(CurrentScreen.AUTH)
                                 }) {
-                                    Text("Sign Up", color = com.biantivirus.security.ui.theme.GoldAccent)
+                                    Text("Register", color = com.biantivirus.security.ui.theme.GoldAccent)
                                 }
                                 TextButton(onClick = {
                                     showGuestAuthPrompt = false
