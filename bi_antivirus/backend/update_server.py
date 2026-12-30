@@ -764,6 +764,7 @@ class CentralUpdateHTTPSServer:
                                 "schema_version": schema_ver,
                                 "schema_ready": schema_ready,
                                 "storage_persistence": persistence_mode,
+                                "durable_persistence": bool(backend_ref.accounts.db.is_postgres or persistent_flag),
                                 "email_mode": backend_ref.accounts.email_adapter.mode_name,
                                 "production_ready": bool(schema_ready and backend_ref.accounts.email_adapter.mode_name == "RESEND_LIVE"),
                             },

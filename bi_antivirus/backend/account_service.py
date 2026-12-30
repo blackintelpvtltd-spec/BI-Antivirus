@@ -256,6 +256,10 @@ class AccountDatabase:
             else (os.environ.get("BI_DATABASE_URL") or os.environ.get("DATABASE_URL") or "")
         ).strip()
         self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        if os.environ.get("BI_REQUIRE_POSTGRES", "").strip() == "1" and not self.is_postgres:
+            raise RuntimeError(
+                "BI_REQUIRE_POSTGRES=1 requires DATABASE_URL or BI_DATABASE_URL to be configured as a PostgreSQL URI."
+            )
         self.engine_name = "postgresql" if self.is_postgres else "sqlite"
         if not self.is_postgres:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)

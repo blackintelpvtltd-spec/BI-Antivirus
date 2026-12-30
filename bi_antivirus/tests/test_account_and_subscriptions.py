@@ -1112,6 +1112,166 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_neon_manifest_active_filtering_sequences_rollback_and_require_postgres(self):
+        import os
+        import sqlite3
+        import time
+        from bi_antivirus.backend.db_adapter import (
+            MIGRATION_MANIFEST,
+            inspect_sqlite_manifest_counts,
+            migrate_sqlite_to_postgres,
+            verify_migration_integrity,
+        )
+        from bi_antivirus.backend.migrate_neon import TABLES
+
+        # 1. Single authoritative 14-table manifest parity
+        self.assertEqual(14, len(MIGRATION_MANIFEST))
+        self.assertEqual(tuple(s.name for s in MIGRATION_MANIFEST), TABLES)
+        for req in ("schema_meta", "email_otps", "sessions", "rate_limits", "email_delivery_logs", "central_security_logs"):
+            self.assertIn(req, TABLES)
+
+        # 2. Build a SQLite DB with active + expired OTPs/sessions, empty tables, and missing table check
+        db_path = self.tmp_path / "manifest_test.db"
+        adb = AccountDatabase(db_path)
+        now = time.time()
+        with adb._connect() as conn:
+            conn.execute(
+                "INSERT INTO users(id, email, display_name, password_hash, password_salt, email_verified, created_at, updated_at) "
+                "VALUES (10, 'u10@example.com', 'U10', 'h', 's', 1, ?, ?)",
+                (now, now),
+            )
+            conn.execute(
+                "INSERT INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at) VALUES (10, 'free', 'FREE', 'ACTIVE', ?, 0)",
+                (now,),
+            )
+            conn.execute(
+                "INSERT INTO email_otps(id, email, purpose, otp_hash, otp_salt, expires_at, created_at, consumed) VALUES (1, 'u10@example.com', 'verify_email', 'h1', 's1', ?, ?, 0)",
+                (now + 300, now),
+            )
+            conn.execute(
+                "INSERT INTO email_otps(id, email, purpose, otp_hash, otp_salt, expires_at, created_at, consumed) VALUES (2, 'u10@example.com', 'verify_email', 'h2', 's2', ?, ?, 0)",
+                (now - 60, now - 360),
+            )
+            conn.execute(
+                "INSERT INTO sessions(session_hash, user_id, expires_at, created_at, revoked) VALUES ('sess_active', 10, ?, ?, 0)",
+                (now + 600, now),
+            )
+            conn.execute(
+                "INSERT INTO sessions(session_hash, user_id, expires_at, created_at, revoked) VALUES ('sess_revoked', 10, ?, ?, 1)",
+                (now + 600, now),
+            )
+            conn.execute("INSERT INTO rate_limits(bucket_key, count, window_start) VALUES ('login:u10', 2, ?)", (now,))
+            conn.commit()
+
+        rep = inspect_sqlite_manifest_counts(db_path, now_ts=now)
+        self.assertEqual(2, rep["email_otps"]["source_total"])
+        self.assertEqual(1, rep["email_otps"]["eligible"])
+        self.assertEqual(1, rep["email_otps"]["excluded_expired"])
+        self.assertEqual(2, rep["sessions"]["source_total"])
+        self.assertEqual(1, rep["sessions"]["eligible"])
+        self.assertEqual(1, rep["sessions"]["excluded_expired"])
+
+        # 3. Simulated Postgres connection: verify ON CONFLICT idempotency, setval() sequence sync, and integrity verification
+        class _FakeCursor:
+            def __init__(self, row):
+                self._row = row
+
+            def fetchone(self):
+                return self._row
+
+        class _FakePgConn:
+            def __init__(self, fail_on_table=None, mismatch_table=None, orphan_table=None):
+                self.executed = []
+                self.committed = 0
+                self.rolled_back = 0
+                self.fail_on_table = fail_on_table
+                self.mismatch_table = mismatch_table
+                self.orphan_table = orphan_table
+                self.counts = {s.name: 0 for s in MIGRATION_MANIFEST}
+                self.seen_keys = set()
+
+            def execute(self, sql, params=()):
+                self.executed.append((sql, tuple(params)))
+                if self.fail_on_table and f"INTO {self.fail_on_table}(" in sql:
+                    raise RuntimeError("Simulated mid-migration failure")
+                for s in MIGRATION_MANIFEST:
+                    if f"INTO {s.name}(" in sql:
+                        key = (s.name, tuple(params[: len(s.pk_columns)]))
+                        if key not in self.seen_keys:
+                            self.seen_keys.add(key)
+                            self.counts[s.name] += 1
+                        return _FakeCursor(None)
+                    if f"SELECT COUNT(*) AS cnt FROM {s.name} t WHERE NOT EXISTS" in sql:
+                        return _FakeCursor({"cnt": 1 if self.orphan_table == s.name else 0})
+                    if sql.strip() == f"SELECT COUNT(*) AS cnt FROM {s.name}":
+                        cnt = 0 if self.mismatch_table == s.name else self.counts[s.name]
+                        return _FakeCursor({"cnt": cnt})
+                return _FakeCursor({"cnt": 0})
+
+            def commit(self):
+                self.committed += 1
+
+            def rollback(self):
+                self.rolled_back += 1
+
+        pg = _FakePgConn()
+        m1 = migrate_sqlite_to_postgres(db_path, "postgresql://unused", now_ts=now, pg_conn_override=pg)
+        self.assertEqual(1, pg.committed)
+        self.assertEqual(0, pg.rolled_back)
+        self.assertEqual(1, m1["users"])
+        self.assertEqual(1, m1["email_otps"])
+        self.assertEqual(1, m1["sessions"])
+        self.assertEqual(1, m1["rate_limits"])
+        self.assertEqual(4, m1["schema_meta"])
+        self.assertTrue(any("pg_get_serial_sequence('users', 'id')" in sql for sql, _ in pg.executed))
+        self.assertTrue(any("pg_get_serial_sequence('email_otps', 'id')" in sql for sql, _ in pg.executed))
+
+        # Idempotent rerun does not duplicate rows
+        migrate_sqlite_to_postgres(db_path, "postgresql://unused", now_ts=now, pg_conn_override=pg)
+        integ = verify_migration_integrity(db_path, "postgresql://unused", now_ts=now, pg_conn_override=pg)
+        self.assertTrue(integ["verified"])
+        self.assertTrue(integ["counts_ok"])
+        self.assertTrue(integ["orphans_ok"])
+
+        # Mismatched count & orphan detection fail verification
+        pg_mismatch = _FakePgConn(mismatch_table="users")
+        pg_mismatch.counts = dict(pg.counts)
+        self.assertFalse(verify_migration_integrity(db_path, "postgresql://unused", now_ts=now, pg_conn_override=pg_mismatch)["verified"])
+
+        pg_orphan = _FakePgConn(orphan_table="sessions")
+        pg_orphan.counts = dict(pg.counts)
+        self.assertFalse(verify_migration_integrity(db_path, "postgresql://unused", now_ts=now, pg_conn_override=pg_orphan)["orphans_ok"])
+
+        # Interrupted migration rolls back cleanly
+        pg_fail = _FakePgConn(fail_on_table="sessions")
+        with self.assertRaises(RuntimeError):
+            migrate_sqlite_to_postgres(db_path, "postgresql://unused", now_ts=now, pg_conn_override=pg_fail)
+        self.assertEqual(1, pg_fail.rolled_back)
+        self.assertEqual(0, pg_fail.committed)
+
+        # Missing table in SQLite handled gracefully
+        partial_db = self.tmp_path / "partial.db"
+        pconn = sqlite3.connect(str(partial_db))
+        pconn.execute("CREATE TABLE schema_meta (version INTEGER PRIMARY KEY)")
+        pconn.execute("INSERT INTO schema_meta(version) VALUES (5)")
+        pconn.commit()
+        pconn.close()
+        partial_rep = inspect_sqlite_manifest_counts(partial_db, now_ts=now)
+        self.assertEqual(0, partial_rep["users"]["present"])
+        self.assertEqual(1, partial_rep["schema_meta"]["source_total"])
+
+        # 4. BI_REQUIRE_POSTGRES=1 blocks silent fallback to ephemeral SQLite
+        prev = os.environ.get("BI_REQUIRE_POSTGRES")
+        try:
+            os.environ["BI_REQUIRE_POSTGRES"] = "1"
+            with self.assertRaises(RuntimeError):
+                AccountDatabase(self.tmp_path / "blocked.db", database_url="")
+        finally:
+            if prev is None:
+                os.environ.pop("BI_REQUIRE_POSTGRES", None)
+            else:
+                os.environ["BI_REQUIRE_POSTGRES"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()
