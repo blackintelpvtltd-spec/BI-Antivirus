@@ -129,7 +129,7 @@ fun AuthScreen(
                     Spacer(modifier = Modifier.width(14.dp))
                     Column {
                         Text("BI ANTIVIRUS", color = GoldAccent, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.8.sp)
-                        Text("BLACK INTEL • SOVEREIGN MOBILE DEFENSE", color = TextSecondary, fontSize = 11.sp)
+                        ParticleIntelligenceBanner(text = "THE BLACK INTELLIGENCE", fontSize = 10.sp)
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (accountState.isSignedIn) "Authenticated Session Active" else "Verify your Gmail / email with a 6-digit OTP to continue",

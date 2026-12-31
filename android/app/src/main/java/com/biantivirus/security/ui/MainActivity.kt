@@ -449,7 +449,7 @@ class MainActivity : FragmentActivity() {
                     targetState = currentScreen,
                     transitionSpec = {
                         when (targetState) {
-                            CurrentScreen.LICENSE, CurrentScreen.AUTH, CurrentScreen.WEB_SHIELD, CurrentScreen.QR_SCANNER ->
+                            CurrentScreen.LICENSE, CurrentScreen.AUTH, CurrentScreen.WEB_SHIELD, CurrentScreen.QR_SCANNER, CurrentScreen.SCANNER ->
                                 BfxTransitions.portalZoom(uiAnimationsEnabled)
                             CurrentScreen.HISTORY, CurrentScreen.QUARANTINE ->
                                 BfxTransitions.paperBurn(uiAnimationsEnabled)
@@ -591,6 +591,12 @@ class MainActivity : FragmentActivity() {
                         lastScanSummary = if (appScanResults.isEmpty()) "No app scan yet" else "${appScanResults.size} apps (${appScanResults.count { it.verdict != com.biantivirus.security.model.ScanVerdict.CLEAN }} flagged)",
                         intelStatusLabel = intelVersion.ifBlank { "Offline + Signed Sync" },
                         animationsEnabled = uiAnimationsEnabled,
+                        isAppScanning = isAppScanning,
+                        appScanProgress = appScanProgress,
+                        isSmartScanning = isSmartScanning,
+                        smartProgressPercent = smartProgressPercent,
+                        recentScans = historyScans,
+                        devicePosture = currentPosture,
                         onAccountClick = {
                             authInitialMode = "LOGIN"
                             authPromptReason = null
