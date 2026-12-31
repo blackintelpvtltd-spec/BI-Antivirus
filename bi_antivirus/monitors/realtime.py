@@ -150,6 +150,7 @@ class RealTimeGuard:
         self.last_error: Optional[str] = None
         self.inaccessible_paths: List[str] = []
         self._watcher_threads: List[threading.Thread] = []
+        self._watcher_handles: List[Any] = []
         self.win32_watchers_active: int = 0
 
         # Self-event suppression prefixes
@@ -249,8 +250,27 @@ class RealTimeGuard:
         self.is_running = False
         self.state = ProtectionState.STOPPED
         self._stop_event.set()
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.windll.kernel32
+                k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+                k32.CancelIoEx.restype = wintypes.BOOL
+                with self._lock:
+                    handles = list(self._watcher_handles)
+                for h_dir in handles:
+                    try:
+                        k32.CancelIoEx(h_dir, None)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=1.0)
+        for t in list(self._watcher_threads):
+            if t.is_alive():
+                t.join(timeout=0.5)
         self._watcher_threads.clear()
         self.win32_watchers_active = 0
         logger.info("Real-Time Guard stopped.")
@@ -355,10 +375,24 @@ class RealTimeGuard:
         """Event-driven Win32 ReadDirectoryChangesW notification loop."""
         if os.name != "nt":
             return
+        h_dir = None
+        k32 = None
         try:
             import ctypes
             from ctypes import wintypes
             k32 = ctypes.windll.kernel32
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.ReadDirectoryChangesW.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
 
             FILE_LIST_DIRECTORY = 0x0001
             FILE_SHARE_READ = 0x00000001
@@ -367,6 +401,7 @@ class RealTimeGuard:
             OPEN_EXISTING = 3
             FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
             filter_flags = 0x00000001 | 0x00000008 | 0x00000010  # FILE_NAME | SIZE | LAST_WRITE
+            invalid_handle = wintypes.HANDLE(-1).value
 
             h_dir = k32.CreateFileW(
                 str(dir_path),
@@ -377,8 +412,12 @@ class RealTimeGuard:
                 FILE_FLAG_BACKUP_SEMANTICS,
                 None,
             )
-            if h_dir == -1 or not h_dir:
+            if not h_dir or h_dir == invalid_handle:
+                h_dir = None
                 return
+
+            with self._lock:
+                self._watcher_handles.append(h_dir)
 
             buf = ctypes.create_string_buffer(32768)
             bytes_ret = wintypes.DWORD(0)
@@ -395,6 +434,8 @@ class RealTimeGuard:
                     None,
                     None,
                 )
+                if self._stop_event.is_set() or not self.is_running:
+                    break
                 if not success or bytes_ret.value == 0:
                     retries += 1
                     if retries > 3:
@@ -419,9 +460,17 @@ class RealTimeGuard:
                     if next_off == 0:
                         break
                     offset += next_off
-            k32.CloseHandle(h_dir)
         except Exception as e:
             logger.debug(f"Win32 ReadDirectoryChangesW loop exited for {dir_path}: {e}")
+        finally:
+            if h_dir is not None and k32 is not None:
+                with self._lock:
+                    if h_dir in self._watcher_handles:
+                        self._watcher_handles.remove(h_dir)
+                try:
+                    k32.CloseHandle(h_dir)
+                except Exception:
+                    pass
 
     def _build_baseline(self) -> None:
         """Snapshot current directory files so only new/modified files trigger scans."""

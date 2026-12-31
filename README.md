@@ -1,13 +1,24 @@
 # BI Antivirus Enterprise — Black Intel Cyber Defense Platform
-### Multi-Platform Sovereign Endpoint Security & Centralized Update Defense
-**Windows 10/11 x64 &bull; Android 8.0+ (API 26–34) &bull; iOS 15.0+ Source-Ready**
+### Multi-Platform Sovereign Endpoint Security, Mobile Defense & Centralized Account Backend
+**Windows 10/11 x64 &bull; Android 8.0+ (API 26–34) &bull; Neon PostgreSQL + Render Backend**
 
-[![Platform Version](https://img.shields.io/badge/Release-v2.4.0-D4AF37.svg?style=for-the-badge&logo=shield)](https://github.com/jitendersainik2006-ops/BI-Antivirus/releases/tag/v2.4.0)
-[![Engine Status](https://img.shields.io/badge/Engine-2026.12--RELEASE-00d285.svg?style=for-the-badge)](#)
+[![Official Repository](https://img.shields.io/badge/GitHub-blackintelpvtltd--spec%2FBI--Antivirus-D4AF37.svg?style=for-the-badge&logo=github)](https://github.com/blackintelpvtltd-spec/BI-Antivirus)
+[![Stable Release](https://img.shields.io/badge/Stable-v2.8.0-00d285.svg?style=for-the-badge)](https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.0)
+[![Pre-Release](https://img.shields.io/badge/Testing-v2.8.1-D4AF37.svg?style=for-the-badge)](https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.1)
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078d7.svg?style=for-the-badge&logo=windows)](#windows-downloads--installation)
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026--34)-3DDC84.svg?style=for-the-badge&logo=android)](#android-downloads--installation)
-[![Windows Tests](https://img.shields.io/badge/Windows%20Tests-343%2F343%20PASSING-brightgreen.svg?style=for-the-badge)](#)
-[![Android Tests](https://img.shields.io/badge/Android%20Tests-103%2F103%20PASSING-brightgreen.svg?style=for-the-badge)](#)
+
+---
+
+## 📱 Android & Backend Highlights (v2.8.1 Testing / Guest Mode)
+
+- **Official Repository:** `https://github.com/blackintelpvtltd-spec/BI-Antivirus`
+- **Production Backend:** `https://bi-antivirus.onrender.com` (Neon Free PostgreSQL `neondb`, schema v5, `persistent_postgres`)
+- **Command Center Dashboard:** `https://bi-antivirus.onrender.com/dashboard`
+- **Guest Mode (Read-Only):** Users can choose **Continue as Guest** to explore the dashboard and subscription plans; all scans, quarantine, history, settings, and protected backend endpoints enforce login.
+- **Core Antivirus Unlimited:** App Integrity, File/APK, Folder Malware Scans, Quarantine Vault, Device Posture, Privacy Audit, and Wi-Fi Security remain free and unlimited.
+- **Payments & SMS Policy:** Razorpay (primary) & Cashfree (backup) remain disabled (`BI_PAYMENTS_LIVE_ENABLED=0`, AutoPay off); Indian SMS OTP remains disabled (`BI_SMS_LIVE_ENABLED=0`).
+- **Latest Stable Release:** [`v2.8.0`](https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.0) | **Testing Pre-Release:** [`v2.8.1`](https://github.com/blackintelpvtltd-spec/BI-Antivirus/releases/tag/v2.8.1)
 
 ---
 
