@@ -4,6 +4,9 @@
   let challengeToken = "";
   let cachedUserEvents = [];
   let cachedAdminUsers = [];
+  let cachedAdminPayments = [];
+  let supportPage = 1;
+  let activeTicketCode = "";
 
   const sidebar = document.getElementById("sidebar");
   const backdrop = document.getElementById("sidebar-backdrop");
@@ -183,6 +186,100 @@
         : `<tr><td colspan="3" class="muted">No email delivery logs recorded.</td></tr>`;
     }
     await loadLogs();
+    await loadAdminPayments();
+    await loadAdminSupport();
+  }
+
+  function renderAdminPayments() {
+    const q = (document.getElementById("p-search")?.value || "").trim().toLowerCase();
+    const st = (document.getElementById("p-status")?.value || "").trim().toUpperCase();
+    const rows = cachedAdminPayments.filter((p) => {
+      if (st && String(p.status).toUpperCase() !== st) return false;
+      if (q && !(String(p.email).toLowerCase().includes(q) || String(p.payment_id).toLowerCase().includes(q) || String(p.order_id).toLowerCase().includes(q))) return false;
+      return true;
+    });
+    const tbody = document.getElementById("p-tx-body");
+    if (!tbody) return;
+    tbody.innerHTML = rows.length
+      ? rows.map((p) => `<tr><td class="mono">${esc(p.email)}</td><td>${esc(p.plan_id)}</td><td>${esc(p.method)}</td><td>${esc(p.currency)} ${(Number(p.amount_paise || 0) / 100).toFixed(2)}</td><td class="mono">${esc(p.payment_id || p.receipt_id || p.order_id)}</td><td><span class="badge">${esc(p.status)}</span></td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted">No matching payment transactions.</td></tr>`;
+  }
+
+  async function loadAdminPayments() {
+    const tok = sessionStorage.getItem(A_TOK) || "";
+    if (!tok) return;
+    const res = await api("/api/v1/admin/payments/analytics", "GET", null, tok);
+    if (!res.ok) return;
+    const a = res.data;
+    document.getElementById("p-revenue").textContent = `₹${Number(a.total_verified_revenue_inr || 0).toFixed(2)}`;
+    document.getElementById("p-paid-pend").textContent = `${a.total_successful_payments || 0} / ${a.pending_payments || 0}`;
+    document.getElementById("p-fail-ref").textContent = `${a.failed_payments || 0} / ${a.refunded_payments || 0}`;
+    document.getElementById("p-subs").textContent = `${a.active_premium_subscriptions || 0} / ${a.expired_subscriptions || 0}`;
+    cachedAdminPayments = a.transactions || [];
+    renderAdminPayments();
+    const subsBody = document.getElementById("p-subs-body");
+    if (subsBody) {
+      const subs = a.subscriptions || [];
+      subsBody.innerHTML = subs.length
+        ? subs.map((s) => `<tr><td class="mono">${esc(s.email)}</td><td>${esc(s.plan_id)}</td><td>${esc(s.tier)}</td><td>${esc(s.status)}</td><td class="mono">${s.activated_at ? esc(new Date(s.activated_at * 1000).toISOString().slice(0, 10)) : "—"}</td><td class="mono">${s.expires_at ? esc(new Date(s.expires_at * 1000).toISOString().slice(0, 10)) : "—"}</td></tr>`).join("")
+        : `<tr><td colspan="6" class="muted">No subscriptions recorded.</td></tr>`;
+    }
+  }
+
+  async function loadAdminSupport() {
+    const tok = sessionStorage.getItem(A_TOK) || "";
+    if (!tok) return;
+    const qs = new URLSearchParams();
+    qs.set("page", String(supportPage));
+    qs.set("page_size", "20");
+    const q = (document.getElementById("s-search")?.value || "").trim();
+    const st = document.getElementById("s-status")?.value || "";
+    const cat = document.getElementById("s-category")?.value || "";
+    const sort = document.getElementById("s-sort")?.value || "newest";
+    if (q) qs.set("q", q);
+    if (st) qs.set("status", st);
+    if (cat) qs.set("category", cat);
+    qs.set("sort", sort);
+    const res = await api(`/api/v1/admin/support/tickets?${qs.toString()}`, "GET", null, tok);
+    if (!res.ok) return;
+    const sum = res.data.summary || {};
+    document.getElementById("s-tot-unans").textContent = `${sum.total || 0} / ${sum.unanswered || 0}`;
+    document.getElementById("s-open").textContent = sum.open || 0;
+    document.getElementById("s-prog").textContent = sum.in_progress || 0;
+    document.getElementById("s-res-cls").textContent = `${sum.resolved || 0} / ${sum.closed || 0}`;
+    document.getElementById("s-page-label").textContent = `Page ${res.data.page || 1} (${res.data.total_filtered || 0} total)`;
+    const body = document.getElementById("s-tickets-body");
+    const tks = res.data.tickets || [];
+    body.innerHTML = tks.length
+      ? tks.map((t) => `<tr><td class="mono">${esc(t.ticket_code)}</td><td class="mono">${esc(t.email)}</td><td>${esc(t.category)}</td><td>${esc(t.subject)}</td><td><span class="badge">${esc(t.status)}</span></td><td><button type="button" class="btn-outline btn-sm" data-ticket="${esc(t.ticket_code)}">Open</button></td></tr>`).join("")
+      : `<tr><td colspan="6" class="muted">No support tickets match the filters.</td></tr>`;
+    body.querySelectorAll("button[data-ticket]").forEach((btn) => {
+      btn.addEventListener("click", () => openAdminTicketDetail(btn.dataset.ticket));
+    });
+  }
+
+  async function openAdminTicketDetail(ticketCode) {
+    const tok = sessionStorage.getItem(A_TOK) || "";
+    if (!tok) return;
+    const res = await api(`/api/v1/admin/support/ticket?ticket_code=${encodeURIComponent(ticketCode)}`, "GET", null, tok);
+    if (!res.ok) {
+      showToast(res.data.error || "Unable to load ticket.", true);
+      return;
+    }
+    const t = res.data;
+    activeTicketCode = t.ticket_code;
+    document.getElementById("s-detail-card").classList.remove("hidden");
+    document.getElementById("sd-title").textContent = `${t.ticket_code} — ${t.subject}`;
+    document.getElementById("sd-status-badge").textContent = t.status;
+    document.getElementById("sd-meta").textContent = `Customer: ${t.email} | Plan: ${t.customer?.tier || "FREE"} | Category: ${t.category}${t.payment_ref ? " | Ref: " + t.payment_ref : ""}`;
+    document.getElementById("sd-desc").textContent = t.description;
+    document.getElementById("sd-reply-status").value = t.status === "OPEN" ? "IN_PROGRESS" : t.status;
+    document.getElementById("sd-replies").innerHTML = (t.replies || [])
+      .map((r) => `<div style="padding:8px;border-left:2px solid #d4af37;margin-bottom:6px"><strong>${esc(r.sender_role)}</strong>: ${esc(r.message)}</div>`)
+      .join("") || `<p class="muted small">No replies yet.</p>`;
+    document.getElementById("sd-notes").innerHTML = (t.internal_notes || [])
+      .map((n) => `<div style="padding:8px;border-left:2px solid #6b7280;margin-bottom:6px"><strong>Internal Note (${esc(n.admin_username)})</strong>: ${esc(n.note)}</div>`)
+      .join("");
   }
 
   async function loadLogs() {
@@ -289,6 +386,42 @@
   });
 
   document.getElementById("f-apply").addEventListener("click", loadLogs);
+  document.getElementById("p-search")?.addEventListener("input", renderAdminPayments);
+  document.getElementById("p-status")?.addEventListener("change", renderAdminPayments);
+  document.getElementById("s-apply")?.addEventListener("click", () => { supportPage = 1; loadAdminSupport(); });
+  document.getElementById("s-prev")?.addEventListener("click", () => { if (supportPage > 1) { supportPage -= 1; loadAdminSupport(); } });
+  document.getElementById("s-next")?.addEventListener("click", () => { supportPage += 1; loadAdminSupport(); });
+  document.getElementById("sd-reply-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!activeTicketCode) return;
+    const tok = sessionStorage.getItem(A_TOK) || "";
+    const msg = document.getElementById("sd-reply-msg").value.trim();
+    const st = document.getElementById("sd-reply-status").value;
+    const idem = `web-${activeTicketCode}-${Date.now()}`;
+    const r = await api("/api/v1/admin/support/reply", "POST", { ticket_code: activeTicketCode, message: msg, status: st, idempotency_key: idem }, tok);
+    if (r.ok) {
+      document.getElementById("sd-reply-msg").value = "";
+      showToast("Reply sent and status updated.");
+      await openAdminTicketDetail(activeTicketCode);
+      await loadAdminSupport();
+    } else {
+      showToast(r.data.error || "Reply failed.", true);
+    }
+  });
+  document.getElementById("sd-note-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!activeTicketCode) return;
+    const tok = sessionStorage.getItem(A_TOK) || "";
+    const note = document.getElementById("sd-note-msg").value.trim();
+    const r = await api("/api/v1/admin/support/note", "POST", { ticket_code: activeTicketCode, note }, tok);
+    if (r.ok) {
+      document.getElementById("sd-note-msg").value = "";
+      showToast("Internal admin note saved.");
+      await openAdminTicketDetail(activeTicketCode);
+    } else {
+      showToast(r.data.error || "Note save failed.", true);
+    }
+  });
   document.getElementById("f-reset").addEventListener("click", () => {
     document.getElementById("f-severity").value = "";
     document.getElementById("f-event").value = "";

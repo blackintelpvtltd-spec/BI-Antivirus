@@ -804,6 +804,12 @@ class CentralUpdateHTTPSServer:
                     elif path == "/api/v1/support/tickets":
                         ok, tickets = backend_ref.accounts.list_user_support_tickets(self._bearer_token())
                         self._send_json(200 if ok else 401, {"tickets": tickets} if ok else {"error": "Authentication required."})
+                    elif path == "/api/v1/support/ticket":
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        tcode = qs.get("ticket_code", [""])[0]
+                        ok, res = backend_ref.accounts.get_user_support_ticket(self._bearer_token(), tcode)
+                        self._send_json(200 if ok else (404 if "not found" in res.get("error", "").lower() else 401), res)
                     elif path == "/api/v1/payments/invoice":
                         qs = urlparse(self.path).query
                         oid = ""
@@ -834,7 +840,27 @@ class CentralUpdateHTTPSServer:
                         self._send_json(200, backend_ref.subscriptions.get_admin_payment_analytics())
                     elif path == "/api/v1/admin/support/tickets":
                         backend_ref._require_admin(self._bearer_token())
-                        self._send_json(200, {"tickets": backend_ref.accounts.admin_list_support_tickets()})
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        df = float(qs["date_from"][0]) if "date_from" in qs and qs["date_from"][0] else None
+                        dt = float(qs["date_to"][0]) if "date_to" in qs and qs["date_to"][0] else None
+                        res = backend_ref.accounts.admin_list_support_tickets(
+                            q=qs.get("q", [""])[0],
+                            status_filter=qs.get("status", [None])[0],
+                            category_filter=qs.get("category", [None])[0],
+                            date_from=df,
+                            date_to=dt,
+                            sort=qs.get("sort", ["newest"])[0],
+                            page=int(qs.get("page", ["1"])[0]),
+                            page_size=int(qs.get("page_size", ["25"])[0]),
+                        )
+                        self._send_json(200, res)
+                    elif path == "/api/v1/admin/support/ticket":
+                        backend_ref._require_admin(self._bearer_token())
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        ok, res = backend_ref.accounts.admin_get_support_ticket(qs.get("ticket_code", [""])[0])
+                        self._send_json(200 if ok else 404, res)
                     elif path == "/api/v1/admin/logs":
                         backend_ref._require_admin(self._bearer_token())
                         from urllib.parse import parse_qs
@@ -1065,6 +1091,15 @@ class CentralUpdateHTTPSServer:
                             ticket_code=data.get("ticket_code", ""),
                             message=data.get("message", ""),
                             new_status=data.get("status", "IN_PROGRESS"),
+                            admin_username=sess.get("username", "admin"),
+                            idempotency_key=data.get("idempotency_key", ""),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/admin/support/note":
+                        sess = backend_ref._require_admin(self._bearer_token(), roles=["SUPER_ADMIN", "SEC_OPS"])
+                        ok, res = backend_ref.accounts.admin_add_support_note(
+                            ticket_code=data.get("ticket_code", ""),
+                            note=data.get("note", ""),
                             admin_username=sess.get("username", "admin"),
                         )
                         self._send_json(200 if ok else 400, res)

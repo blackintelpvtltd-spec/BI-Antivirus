@@ -71,6 +71,8 @@ MIGRATION_MANIFEST: Tuple[TableMigrationSpec, ...] = (
     TableMigrationSpec("central_security_logs", ("id",), has_serial_id=True),
     TableMigrationSpec("support_tickets", ("id",), has_serial_id=True, fk_user_col="user_id"),
     TableMigrationSpec("support_ticket_replies", ("id",), has_serial_id=True),
+    TableMigrationSpec("support_ticket_notes", ("id",), has_serial_id=True),
+    TableMigrationSpec("support_ticket_status_history", ("id",), has_serial_id=True),
 )
 
 
@@ -110,7 +112,7 @@ def translate_sql_for_postgres(sql: str) -> Tuple[str, bool]:
     upper_s = s.upper()
     if (
         re.match(
-            r"^\s*INSERT\s+INTO\s+(users|email_otps|email_delivery_logs|central_security_logs|payments|support_tickets|support_ticket_replies)\b",
+            r"^\s*INSERT\s+INTO\s+(users|email_otps|email_delivery_logs|central_security_logs|payments|support_tickets|support_ticket_replies|support_ticket_notes|support_ticket_status_history)\b",
             s,
             re.IGNORECASE,
         )

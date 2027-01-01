@@ -43,11 +43,13 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertTrue(ok_l, res_l)
         return res_l["session_token"]
 
-    def test_schema_v6_and_manifest_tables(self):
+    def test_schema_v7_and_manifest_tables(self):
         names = {s.name for s in MIGRATION_MANIFEST}
         self.assertIn("support_tickets", names)
         self.assertIn("support_ticket_replies", names)
-        pg_sql, needs_ret = translate_sql_for_postgres("INSERT INTO support_tickets(ticket_code) VALUES (?)")
+        self.assertIn("support_ticket_notes", names)
+        self.assertIn("support_ticket_status_history", names)
+        pg_sql, needs_ret = translate_sql_for_postgres("INSERT INTO support_ticket_notes(ticket_id) VALUES (?)")
         self.assertTrue(needs_ret)
         self.assertIn("RETURNING id", pg_sql)
 
@@ -242,14 +244,31 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertEqual(len(list_b), 0)
         self.assertFalse(self.accounts.get_user_support_ticket(tok_b, tkt["ticket_code"], now_ts=now + 25)[0])
 
-        # Admin reply updates status and attaches reply
+        # Admin reply updates status, prevents duplicate idempotency key, and internal note stays admin-only
         ok_rep, _ = self.accounts.admin_reply_support_ticket(
-            tkt["ticket_code"], "Verified your transaction; Premium is now active.", "RESOLVED", "sec_admin", now_ts=now + 30
+            tkt["ticket_code"], "Verified your transaction; Premium is now active.", "RESOLVED", "sec_admin", idempotency_key="idem-1", now_ts=now + 30
         )
         self.assertTrue(ok_rep)
+        ok_dup, dup_res = self.accounts.admin_reply_support_ticket(
+            tkt["ticket_code"], "Verified your transaction; Premium is now active.", "RESOLVED", "sec_admin", idempotency_key="idem-1", now_ts=now + 31
+        )
+        self.assertTrue(ok_dup)
+        self.assertTrue(dup_res.get("duplicate_ignored"))
+        ok_note, _ = self.accounts.admin_add_support_note(tkt["ticket_code"], "Internal check: UPI settled.", "sec_admin", now_ts=now + 32)
+        self.assertTrue(ok_note)
+
         _, fetched = self.accounts.get_user_support_ticket(tok_a, tkt["ticket_code"], now_ts=now + 35)
         self.assertEqual(fetched["status"], "RESOLVED")
         self.assertEqual(len(fetched["replies"]), 1)
+        self.assertNotIn("internal_notes", fetched)
+        self.assertGreaterEqual(len(fetched["status_history"]), 2)
+
+        adm_list = self.accounts.admin_list_support_tickets(q=tkt["ticket_code"], status_filter="RESOLVED")
+        self.assertEqual(adm_list["summary"]["resolved"], 1)
+        self.assertEqual(len(adm_list["tickets"]), 1)
+        ok_adm_det, adm_det = self.accounts.admin_get_support_ticket(tkt["ticket_code"])
+        self.assertTrue(ok_adm_det)
+        self.assertEqual(len(adm_det["internal_notes"]), 1)
 
     def test_http_auth_enforcement_for_guest_and_admin_endpoints(self):
         backend = CentralUpdateBackend(backend_dir=self.tmp_path / "srv")

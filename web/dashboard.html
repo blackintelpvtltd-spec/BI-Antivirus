@@ -43,6 +43,14 @@
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           <span>Admin Operations</span>
         </button>
+        <button type="button" class="nav-item" data-view="payments-view">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg>
+          <span>Payments &amp; Subs</span>
+        </button>
+        <button type="button" class="nav-item" data-view="support-view">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Admin Support</span>
+        </button>
         <button type="button" class="nav-item" data-view="logs-view">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
           <span>Centralized Logs</span>
@@ -205,6 +213,135 @@
                 </table>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAYMENTS & SUBSCRIPTIONS VIEW (ADMIN 2FA) -->
+      <section id="payments-view" class="view">
+        <div class="grid-cards">
+          <div class="glass-card kpi-card"><span class="kpi-label">Verified Revenue</span><p id="p-revenue" class="metric">₹0</p></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">Paid / Pending</span><p id="p-paid-pend" class="metric">0 / 0</p></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">Failed / Refunded</span><p id="p-fail-ref" class="metric">0 / 0</p></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">Active / Expired Subs</span><p id="p-subs" class="metric">0 / 0</p></div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-header-row">
+            <h3>Payment Transactions (Admin 2FA Required)</h3>
+            <div class="filter-row">
+              <input type="search" id="p-search" class="input-sm" placeholder="Search email or ID..." />
+              <select id="p-status" aria-label="Filter payment status">
+                <option value="">All Statuses</option>
+                <option value="PAID">PAID</option>
+                <option value="PENDING">PENDING</option>
+                <option value="FAILED">FAILED</option>
+                <option value="CANCELLED">CANCELLED</option>
+                <option value="REFUNDED">REFUNDED</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>User</th><th>Plan</th><th>Method</th><th>Amount</th><th>Ref / Payment ID</th><th>Status</th></tr></thead>
+              <tbody id="p-tx-body"><tr><td colspan="6" class="muted">Authenticate as Admin to view payment analytics.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="glass-card" style="margin-top:16px">
+          <div class="card-header-row"><h3>User Subscriptions</h3></div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>User</th><th>Plan</th><th>Tier</th><th>Status</th><th>Activated</th><th>Expires</th></tr></thead>
+              <tbody id="p-subs-body"><tr><td colspan="6" class="muted">Authenticate as Admin to view subscriptions.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ADMIN SUPPORT DASHBOARD VIEW (ADMIN 2FA) -->
+      <section id="support-view" class="view">
+        <div class="grid-cards">
+          <div class="glass-card kpi-card"><span class="kpi-label">Total / Unanswered</span><p id="s-tot-unans" class="metric">0 / 0</p></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">Open</span><p id="s-open" class="metric">0</p></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">In Progress</span><p id="s-prog" class="metric">0</p></div>
+          <div class="glass-card kpi-card"><span class="kpi-label">Resolved / Closed</span><p id="s-res-cls" class="metric">0 / 0</p></div>
+        </div>
+
+        <div class="glass-card">
+          <div class="card-header-row">
+            <h3>Support Ticket Queue</h3>
+            <div class="filter-row">
+              <input type="search" id="s-search" class="input-sm" placeholder="Ticket ID, email, subject..." />
+              <select id="s-status">
+                <option value="">All Statuses</option>
+                <option value="OPEN">OPEN</option>
+                <option value="IN_PROGRESS">IN_PROGRESS</option>
+                <option value="RESOLVED">RESOLVED</option>
+                <option value="CLOSED">CLOSED</option>
+              </select>
+              <select id="s-category">
+                <option value="">All Categories</option>
+                <option value="Account">Account</option>
+                <option value="Login">Login</option>
+                <option value="OTP">OTP</option>
+                <option value="Payment">Payment</option>
+                <option value="Subscription">Subscription</option>
+                <option value="Antivirus Scan">Antivirus Scan</option>
+                <option value="App Bug">App Bug</option>
+                <option value="Other">Other</option>
+              </select>
+              <select id="s-sort">
+                <option value="newest">Newest First</option>
+                <option value="oldest">Oldest First</option>
+              </select>
+              <button type="button" id="s-apply" class="btn-gold btn-sm">Apply</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Ticket ID</th><th>User</th><th>Category</th><th>Subject</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody id="s-tickets-body"><tr><td colspan="6" class="muted">Authenticate as Admin to manage support tickets.</td></tr></tbody>
+            </table>
+          </div>
+          <div class="filter-row" style="margin-top:10px;justify-content:flex-end">
+            <button type="button" id="s-prev" class="btn-outline btn-sm">Prev</button>
+            <span id="s-page-label" class="muted small">Page 1</span>
+            <button type="button" id="s-next" class="btn-outline btn-sm">Next</button>
+          </div>
+        </div>
+
+        <div id="s-detail-card" class="glass-card hidden" style="margin-top:16px">
+          <div class="card-header-row">
+            <h3 id="sd-title">Ticket Details</h3>
+            <span id="sd-status-badge" class="badge badge-gold">OPEN</span>
+          </div>
+          <p id="sd-meta" class="muted small"></p>
+          <p id="sd-desc" style="margin:10px 0"></p>
+          <div id="sd-replies" style="margin:10px 0"></div>
+          <div id="sd-notes" style="margin:10px 0"></div>
+          <div class="grid-2" style="margin-top:12px">
+            <form id="sd-reply-form" class="form-col">
+              <label>Reply to User
+                <textarea id="sd-reply-msg" rows="3" placeholder="Write helpful reply..." required></textarea>
+              </label>
+              <label>Update Status
+                <select id="sd-reply-status">
+                  <option value="IN_PROGRESS">IN_PROGRESS</option>
+                  <option value="RESOLVED">RESOLVED</option>
+                  <option value="CLOSED">CLOSED</option>
+                  <option value="OPEN">OPEN</option>
+                </select>
+              </label>
+              <button type="submit" class="btn-gold">Send Reply &amp; Update Status</button>
+            </form>
+            <form id="sd-note-form" class="form-col">
+              <label>Internal Admin Note (Hidden from User)
+                <textarea id="sd-note-msg" rows="3" placeholder="Internal investigation note..." required></textarea>
+              </label>
+              <button type="submit" class="btn-outline">Save Internal Note</button>
+            </form>
           </div>
         </div>
       </section>

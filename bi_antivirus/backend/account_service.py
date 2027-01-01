@@ -246,7 +246,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 6
+    SCHEMA_VERSION = 7
 
     def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
@@ -480,6 +480,33 @@ class AccountDatabase:
                     CREATE INDEX IF NOT EXISTS idx_support_tickets_user_id ON support_tickets(user_id);
                     CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status);
                     CREATE INDEX IF NOT EXISTS idx_support_replies_ticket_id ON support_ticket_replies(ticket_id);
+                    """
+                )
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (6,))
+            if current < 7:
+                # Non-destructive v6 -> v7 migration: internal admin notes, status history, and reply idempotency
+                rep_cols = {r["name"] for r in conn.execute("PRAGMA table_info(support_ticket_replies)").fetchall()}
+                if "idempotency_key" not in rep_cols:
+                    conn.execute("ALTER TABLE support_ticket_replies ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''")
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS support_ticket_notes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ticket_id INTEGER NOT NULL,
+                        admin_username TEXT NOT NULL,
+                        note TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS support_ticket_status_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ticket_id INTEGER NOT NULL,
+                        old_status TEXT NOT NULL,
+                        new_status TEXT NOT NULL,
+                        changed_by TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_support_notes_ticket_id ON support_ticket_notes(ticket_id);
+                    CREATE INDEX IF NOT EXISTS idx_support_history_ticket_id ON support_ticket_status_history(ticket_id);
                     """
                 )
                 conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
@@ -1514,6 +1541,7 @@ class AccountService:
     # --- Help & Support Ticket System ---
 
     SUPPORT_TICKET_STATUSES = ("OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED")
+    SUPPORT_ISSUE_CATEGORIES = ("Account", "Login", "OTP", "Payment", "Subscription", "Antivirus Scan", "App Bug", "Other")
 
     @staticmethod
     def get_support_info() -> Dict[str, Any]:
@@ -1521,32 +1549,45 @@ class AccountService:
         faqs = [
             {
                 "id": "account_login",
-                "category": "Account & Login",
+                "category": "Account",
                 "question": "How do I sign in or switch from Guest Mode?",
-                "answer": "Open Account from the dashboard header or choose Login / Register. Enter your email to receive a 6-digit OTP or sign in with your password. Guest Mode is read-only and never creates an account.",
+                "answer": "Open Account from the dashboard header or choose Login / Register. Guest Mode is read-only and never creates an account.",
+            },
+            {
+                "id": "login_otp",
+                "category": "OTP",
+                "question": "Not receiving my 6-digit OTP or seeing a cooldown?",
+                "answer": "Check your Spam/Promotions folder and verify your email spelling. Resend has a 60-second cooldown and each OTP is valid for 5 minutes (max 5 attempts).",
             },
             {
                 "id": "password_recovery",
-                "category": "Password Recovery",
+                "category": "Login",
                 "question": "I forgot my password. How do I reset it?",
                 "answer": "On the Login screen, tap 'Forgot Password?', enter your registered email address, request a 6-digit OTP, and set a new password (8+ characters).",
             },
             {
                 "id": "premium_plans",
-                "category": "Premium & Subscriptions",
+                "category": "Subscription",
                 "question": "What stays free and what does Premium unlock?",
                 "answer": "Core App Scan, File/APK Scan, Folder Scan, Quarantine Vault, Privacy Audit, Wi-Fi Security, and Device Posture are always unlimited and free. Premium unlocks Web & Link Shield, QR Threat Scanner, OEM Shield, Rocket Boost, and Performance Center.",
             },
             {
                 "id": "payment_pending",
-                "category": "Payment & Activation",
+                "category": "Payment",
                 "question": "My payment is pending or succeeded, but Premium is not active yet.",
-                "answer": "Premium activates automatically only after Razorpay confirms the payment via our server webhook. Tap 'Refresh Status' on the Subscription screen. If it remains pending after 5 minutes, submit a Support Ticket below with your Razorpay Payment ID or reference.",
+                "answer": "Premium activates automatically only after Razorpay confirms the payment via our server webhook. Tap 'Refresh' on the Subscription screen. If it remains pending, submit a Support Ticket below with your payment reference.",
+            },
+            {
+                "id": "scan_help",
+                "category": "Antivirus Scan",
+                "question": "How do I scan apps or report a false positive?",
+                "answer": "Tap Quick Smart Scan on the dashboard to inspect all installed apps, or Scan File to check APKs and documents. You can report false positives directly from the scan result card.",
             },
         ]
         return {
             "support_contact": configured_contact if configured_contact else None,
             "ticket_channel_available": True,
+            "categories": list(AccountService.SUPPORT_ISSUE_CATEGORIES),
             "faqs": faqs,
         }
 
@@ -1587,9 +1628,16 @@ class AccountService:
                 """,
                 (ticket_code, uid, prof["email"], clean_cat, clean_subj[:140], clean_desc[:2000], clean_ref, now, now),
             )
+            ticket_id = cur.lastrowid
+            conn.execute(
+                """
+                INSERT INTO support_ticket_status_history(ticket_id, old_status, new_status, changed_by, created_at)
+                VALUES (?, '', 'OPEN', ?, ?)
+                """,
+                (ticket_id, prof["email"], now),
+            )
             self._audit(conn, prof["email"], "SUPPORT_TICKET_CREATED", f"ticket={ticket_code} category={clean_cat}", now)
             conn.commit()
-            ticket_id = cur.lastrowid
         return True, {
             "id": ticket_id,
             "ticket_code": ticket_code,
@@ -1601,6 +1649,7 @@ class AccountService:
             "created_at": now,
             "updated_at": now,
             "replies": [],
+            "status_history": [{"old_status": "", "new_status": "OPEN", "changed_by": prof["email"], "created_at": now}],
         }
 
     def list_user_support_tickets(self, session_token: str, now_ts: Optional[float] = None) -> Tuple[bool, List[Dict[str, Any]]]:
@@ -1624,7 +1673,12 @@ class AccountService:
                     "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
                     (t["id"],),
                 ).fetchall()
+                hist = conn.execute(
+                    "SELECT old_status, new_status, changed_by, created_at FROM support_ticket_status_history WHERE ticket_id = ? ORDER BY id ASC",
+                    (t["id"],),
+                ).fetchall()
                 t["replies"] = [dict(rep) for rep in replies]
+                t["status_history"] = [dict(h) for h in hist]
                 tickets.append(t)
             return True, tickets
 
@@ -1654,28 +1708,152 @@ class AccountService:
                 "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
                 (t["id"],),
             ).fetchall()
+            hist = conn.execute(
+                "SELECT old_status, new_status, changed_by, created_at FROM support_ticket_status_history WHERE ticket_id = ? ORDER BY id ASC",
+                (t["id"],),
+            ).fetchall()
             t["replies"] = [dict(rep) for rep in replies]
+            t["status_history"] = [dict(h) for h in hist]
             return True, t
 
-    def admin_list_support_tickets(self, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    def admin_list_support_tickets(
+        self,
+        q: str = "",
+        status_filter: Optional[str] = None,
+        category_filter: Optional[str] = None,
+        date_from: Optional[float] = None,
+        date_to: Optional[float] = None,
+        sort: str = "newest",
+        page: int = 1,
+        page_size: int = 25,
+    ) -> Dict[str, Any]:
         with self.db._lock, self.db._connect() as conn:
-            if status_filter:
-                rows = conn.execute(
-                    "SELECT * FROM support_tickets WHERE status = ? ORDER BY id DESC",
-                    (status_filter.strip().upper(),),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM support_tickets ORDER BY id DESC").fetchall()
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                t = dict(r)
+            all_rows = [dict(r) for r in conn.execute("SELECT * FROM support_tickets ORDER BY id DESC").fetchall()]
+            reply_counts = {
+                int(r["ticket_id"]): int(r["cnt"])
+                for r in conn.execute("SELECT ticket_id, COUNT(*) AS cnt FROM support_ticket_replies GROUP BY ticket_id").fetchall()
+            }
+            summary = {
+                "total": len(all_rows),
+                "open": sum(1 for r in all_rows if r["status"] == "OPEN"),
+                "in_progress": sum(1 for r in all_rows if r["status"] == "IN_PROGRESS"),
+                "resolved": sum(1 for r in all_rows if r["status"] == "RESOLVED"),
+                "closed": sum(1 for r in all_rows if r["status"] == "CLOSED"),
+                "unanswered": sum(1 for r in all_rows if reply_counts.get(int(r["id"]), 0) == 0),
+            }
+
+            q_low = (q or "").strip().lower()
+            st_up = (status_filter or "").strip().upper()
+            cat_low = (category_filter or "").strip().lower()
+            filtered = []
+            for r in all_rows:
+                if st_up and r["status"].upper() != st_up:
+                    continue
+                if cat_low and r["category"].lower() != cat_low:
+                    continue
+                if date_from is not None and float(r["created_at"]) < date_from:
+                    continue
+                if date_to is not None and float(r["created_at"]) > date_to:
+                    continue
+                if q_low and not (
+                    q_low in r["ticket_code"].lower()
+                    or q_low in r["email"].lower()
+                    or q_low in r["subject"].lower()
+                ):
+                    continue
+                r["reply_count"] = reply_counts.get(int(r["id"]), 0)
+                filtered.append(r)
+
+            if (sort or "").strip().lower() == "oldest":
+                filtered.sort(key=lambda x: float(x["created_at"]))
+
+            safe_size = max(1, min(100, int(page_size)))
+            safe_page = max(1, int(page))
+            start = (safe_page - 1) * safe_size
+            paged = filtered[start : start + safe_size]
+
+            for t in paged:
                 replies = conn.execute(
                     "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
                     (t["id"],),
                 ).fetchall()
                 t["replies"] = [dict(rep) for rep in replies]
-                out.append(t)
-            return out
+
+            return {
+                "summary": summary,
+                "tickets": paged,
+                "total_filtered": len(filtered),
+                "page": safe_page,
+                "page_size": safe_size,
+            }
+
+    def admin_get_support_ticket(self, ticket_code: str) -> Tuple[bool, Dict[str, Any]]:
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM support_tickets WHERE ticket_code = ?",
+                (ticket_code.strip().upper(),),
+            ).fetchone()
+            if not row:
+                return False, {"error": "Support ticket not found."}
+            t = dict(row)
+            user_row = conn.execute(
+                """
+                SELECT u.email, u.display_name, u.email_verified, u.account_status, u.created_at,
+                       COALESCE(sub.plan_id, 'free_standard') AS plan_id,
+                       COALESCE(sub.tier, 'FREE') AS tier,
+                       COALESCE(sub.status, 'FREE') AS subscription_status
+                FROM users u LEFT JOIN subscriptions sub ON sub.user_id = u.id
+                WHERE u.id = ?
+                """,
+                (t["user_id"],),
+            ).fetchone()
+            t["customer"] = dict(user_row) if user_row else {"email": t["email"]}
+            t["replies"] = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
+                    (t["id"],),
+                ).fetchall()
+            ]
+            t["status_history"] = [
+                dict(h)
+                for h in conn.execute(
+                    "SELECT old_status, new_status, changed_by, created_at FROM support_ticket_status_history WHERE ticket_id = ? ORDER BY id ASC",
+                    (t["id"],),
+                ).fetchall()
+            ]
+            t["internal_notes"] = [
+                dict(n)
+                for n in conn.execute(
+                    "SELECT id, admin_username, note, created_at FROM support_ticket_notes WHERE ticket_id = ? ORDER BY id ASC",
+                    (t["id"],),
+                ).fetchall()
+            ]
+            return True, t
+
+    def admin_add_support_note(
+        self,
+        ticket_code: str,
+        note: str,
+        admin_username: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        clean_note = (note or "").strip()
+        if not clean_note:
+            return False, {"error": "Internal note cannot be empty."}
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute("SELECT * FROM support_tickets WHERE ticket_code = ?", (ticket_code.strip().upper(),)).fetchone()
+            if not row:
+                return False, {"error": "Support ticket not found."}
+            conn.execute(
+                "INSERT INTO support_ticket_notes(ticket_id, admin_username, note, created_at) VALUES (?, ?, ?, ?)",
+                (row["id"], admin_username, clean_note[:2000], now),
+            )
+            conn.execute("UPDATE support_tickets SET updated_at = ? WHERE id = ?", (now, row["id"]))
+            self._audit(conn, row["email"], "ADMIN_SUPPORT_NOTE", f"ticket={row['ticket_code']} by={admin_username}", now)
+            conn.commit()
+            return True, {"ticket_code": row["ticket_code"], "noted_at": now}
 
     def admin_reply_support_ticket(
         self,
@@ -1683,6 +1861,7 @@ class AccountService:
         message: str,
         new_status: str,
         admin_username: str,
+        idempotency_key: str = "",
         now_ts: Optional[float] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
         now = now_ts if now_ts is not None else time.time()
@@ -1692,6 +1871,7 @@ class AccountService:
         clean_status = (new_status or "IN_PROGRESS").strip().upper()
         if clean_status not in self.SUPPORT_TICKET_STATUSES:
             return False, {"error": f"Invalid status. Must be one of {self.SUPPORT_TICKET_STATUSES}."}
+        clean_idem = (idempotency_key or "").strip()[:80]
 
         with self.db._lock, self.db._connect() as conn:
             row = conn.execute(
@@ -1700,13 +1880,29 @@ class AccountService:
             ).fetchone()
             if not row:
                 return False, {"error": "Support ticket not found."}
+            if clean_idem:
+                dup = conn.execute(
+                    "SELECT id FROM support_ticket_replies WHERE ticket_id = ? AND idempotency_key = ?",
+                    (row["id"], clean_idem),
+                ).fetchone()
+                if dup:
+                    return True, {"ticket_code": row["ticket_code"], "status": row["status"], "duplicate_ignored": True}
             conn.execute(
                 """
-                INSERT INTO support_ticket_replies(ticket_id, sender_role, sender_email, message, created_at)
-                VALUES (?, 'ADMIN', ?, ?, ?)
+                INSERT INTO support_ticket_replies(ticket_id, sender_role, sender_email, message, idempotency_key, created_at)
+                VALUES (?, 'ADMIN', ?, ?, ?, ?)
                 """,
-                (row["id"], admin_username, clean_msg[:2000], now),
+                (row["id"], admin_username, clean_msg[:2000], clean_idem, now),
             )
+            old_status = row["status"]
+            if old_status != clean_status:
+                conn.execute(
+                    """
+                    INSERT INTO support_ticket_status_history(ticket_id, old_status, new_status, changed_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (row["id"], old_status, clean_status, admin_username, now),
+                )
             conn.execute(
                 "UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?",
                 (clean_status, now, row["id"]),
