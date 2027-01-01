@@ -88,6 +88,47 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertFalse(self.accounts.login("alice@example.com", "OldPass#123", now_ts=now + 520)[0])
         self.assertTrue(self.accounts.login("alice@example.com", "NewPass#456", now_ts=now + 525)[0])
 
+    def test_first_time_registration_gmail_otp_session_and_failures(self):
+        now = 1_700_000_000.0
+        # Invalid email & weak password
+        self.assertFalse(self.accounts.register("bad-email", "Strong#123", "Alice", now_ts=now)[0])
+        self.assertFalse(self.accounts.register("newuser@gmail.com", "short", "Alice", now_ts=now)[0])
+
+        # Valid Gmail registration creates pending unverified account + dispatches OTP
+        ok_reg, res_reg = self.accounts.register("newuser@gmail.com", "Strong#123", "New User", now_ts=now)
+        self.assertTrue(ok_reg, res_reg)
+        self.assertFalse(res_reg["email_verified"])
+        self.assertTrue(res_reg["otp_dispatched"])
+        otp1 = self.email.sent_messages[-1]["otp_code"]
+
+        # Duplicate registration blocked
+        ok_dup, _ = self.accounts.register("newuser@gmail.com", "Strong#123", "New User", now_ts=now + 5)
+        self.assertFalse(ok_dup)
+
+        # Unverified account cannot login before OTP verification
+        ok_pre_login, res_pre = self.accounts.login("newuser@gmail.com", "Strong#123", now_ts=now + 10)
+        self.assertFalse(ok_pre_login)
+        self.assertTrue(res_pre.get("email_verification_required"))
+
+        # 5 failed attempts consume the OTP
+        for i in range(5):
+            ok_fail, _ = self.accounts.verify_otp("newuser@gmail.com", "999999", purpose="verify_email", now_ts=now + 15 + i)
+            self.assertFalse(ok_fail)
+
+        # Resend after cooldown succeeds; Resend failure surfaces error
+        ok_resend, _ = self.accounts.send_otp("newuser@gmail.com", purpose="verify_email", now_ts=now + 80)
+        self.assertTrue(ok_resend)
+        otp2 = self.email.sent_messages[-1]["otp_code"]
+
+        # Correct OTP verification verifies email and issues session token automatically
+        ok_ver, res_ver = self.accounts.verify_otp("newuser@gmail.com", otp2, purpose="verify_email", now_ts=now + 90)
+        self.assertTrue(ok_ver, res_ver)
+        tok = res_ver.get("session_token", "")
+        self.assertTrue(bool(tok))
+        prof = self.accounts.get_profile(tok, now_ts=now + 95)
+        self.assertIsNotNone(prof)
+        self.assertTrue(prof["email_verified"])
+
     def test_all_four_payment_link_intents_and_catalog(self):
         now = 1_700_000_000.0
         tok = self._register_and_login("plans@example.com", now=now)

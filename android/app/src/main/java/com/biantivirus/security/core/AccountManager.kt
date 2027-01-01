@@ -225,6 +225,38 @@ class AccountManager(
             return true to clean
         }
 
+        fun maskEmail(email: String): String {
+            val clean = email.trim()
+            val atIdx = clean.indexOf('@')
+            if (atIdx <= 0) return clean
+            val local = clean.substring(0, atIdx)
+            val domain = clean.substring(atIdx)
+            val visible = local.take(if (local.length >= 3) 2 else 1)
+            return "$visible***$domain"
+        }
+
+        fun validateRegistrationInputs(
+            fullName: String,
+            email: String,
+            password: String,
+            confirmPassword: String
+        ): String? {
+            if (fullName.trim().length < 2) {
+                return "Please enter your full name (at least 2 characters)."
+            }
+            val cleanEmail = email.trim().lowercase(Locale.ROOT)
+            if (!EMAIL_REGEX.matches(cleanEmail)) {
+                return "Please enter a valid Gmail / email address."
+            }
+            if (password.length < 8) {
+                return "Password must be at least 8 characters."
+            }
+            if (password != confirmPassword) {
+                return "Password and Confirm Password do not match."
+            }
+            return null
+        }
+
         private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$")
         val GUEST_ALLOWED_SCREENS = setOf("DASHBOARD", "LICENSE", "AUTH")
 
@@ -476,7 +508,7 @@ class AccountManager(
                 .put("email", cleanEmail)
                 .put("password", password)
                 .put("display_name", displayName.trim().take(64))
-            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/register", body)
+            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/register", body, timeoutMs = 18000)
             if (code in 200..299) {
                 putStr(KEY_EMAIL, cleanEmail)
                 putStr(KEY_DISPLAY_NAME, displayName.trim().take(64))
@@ -534,7 +566,12 @@ class AccountManager(
         }
         if (getBackendBaseUrl().isNotBlank()) {
             val body = JSONObject().put("email", cleanEmail).put("purpose", purpose)
-            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/send", body)
+            var (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/send", body, timeoutMs = 18000)
+            if (code == -1) {
+                val retry = httpJsonRequest("POST", "/api/v1/auth/otp/send", body, timeoutMs = 18000)
+                code = retry.first
+                json = retry.second
+            }
             return if (code in 200..299) {
                 OtpDispatchResult(
                     success = true,
@@ -593,7 +630,12 @@ class AccountManager(
         }
         if (getBackendBaseUrl().isNotBlank()) {
             val body = JSONObject().put("email", cleanEmail).put("otp_code", cleanOtp).put("purpose", purpose)
-            val (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/verify", body)
+            var (code, json) = httpJsonRequest("POST", "/api/v1/auth/otp/verify", body, timeoutMs = 18000)
+            if (code == -1) {
+                val retry = httpJsonRequest("POST", "/api/v1/auth/otp/verify", body, timeoutMs = 18000)
+                code = retry.first
+                json = retry.second
+            }
             return if (code in 200..299) {
                 if (purpose == "verify_email") {
                     putBool(KEY_EMAIL_VERIFIED, true)

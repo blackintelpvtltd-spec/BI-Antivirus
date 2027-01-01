@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,17 +51,19 @@ fun AuthScreen(
     isMandatoryGate: Boolean = false
 ) {
     val resolvedInitial = if (initialMode == "LOGIN" && isMandatoryGate) "OTP_LOGIN" else initialMode
-    var mode by remember(resolvedInitial) { mutableStateOf(resolvedInitial) } // OTP_LOGIN, LOGIN, REGISTER, OTP, RESET
-    var emailInput by remember { mutableStateOf(accountState.email ?: "") }
-    var displayNameInput by remember { mutableStateOf(accountState.displayName) }
+    var mode by rememberSaveable(resolvedInitial) { mutableStateOf(resolvedInitial) } // OTP_LOGIN, LOGIN, REGISTER, OTP, RESET
+    var emailInput by rememberSaveable { mutableStateOf(accountState.email ?: "") }
+    var displayNameInput by rememberSaveable { mutableStateOf(accountState.displayName) }
     var passwordInput by remember { mutableStateOf("") }
-    var otpInput by remember { mutableStateOf("") }
-    var otpSentStage by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    var isError by remember { mutableStateOf(false) }
-    var qaOtpHint by remember { mutableStateOf<String?>(null) }
-    var cooldownSeconds by remember { mutableIntStateOf(0) }
-    var otpPurpose by remember { mutableStateOf("verify_email") }
+    var confirmPasswordInput by remember { mutableStateOf("") }
+    var otpInput by rememberSaveable { mutableStateOf("") }
+    var otpSentStage by rememberSaveable { mutableStateOf(false) }
+    var statusMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    var isError by rememberSaveable { mutableStateOf(false) }
+    var qaOtpHint by rememberSaveable { mutableStateOf<String?>(null) }
+    var cooldownSeconds by rememberSaveable { mutableIntStateOf(0) }
+    var otpExpirySeconds by rememberSaveable { mutableIntStateOf(0) }
+    var otpPurpose by rememberSaveable { mutableStateOf("verify_email") }
     var isBusy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
@@ -68,6 +71,13 @@ fun AuthScreen(
         if (cooldownSeconds > 0) {
             delay(1000)
             cooldownSeconds--
+        }
+    }
+
+    LaunchedEffect(otpExpirySeconds) {
+        if (otpExpirySeconds > 0) {
+            delay(1000)
+            otpExpirySeconds--
         }
     }
 
@@ -205,8 +215,8 @@ fun AuthScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     listOf(
                         "OTP_LOGIN" to "Email OTP",
-                        "LOGIN" to "Password",
-                        "REGISTER" to "Sign Up",
+                        "LOGIN" to "Login",
+                        "REGISTER" to "Create Account",
                         "RESET" to "Reset"
                     ).forEach { (key, label) ->
                         val selected = mode == key
@@ -250,15 +260,17 @@ fun AuthScreen(
                             fontSize = 11.sp
                         )
 
-                        OutlinedTextField(
-                            value = emailInput,
-                            onValueChange = { emailInput = it },
-                            label = { Text("Gmail / Email Address") },
-                            leadingIcon = { Icon(Icons.Default.Email, contentDescription = null, tint = GoldAccent) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (mode != "OTP") {
+                            OutlinedTextField(
+                                value = emailInput,
+                                onValueChange = { emailInput = it },
+                                label = { Text("Gmail / Email Address") },
+                                leadingIcon = { Icon(Icons.Default.Email, contentDescription = null, tint = GoldAccent) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
 
                         if (mode == "OTP_LOGIN") {
                             AnimatedVisibility(visible = otpSentStage) {
@@ -359,22 +371,129 @@ fun AuthScreen(
                                     )
                                 }
                             }
+                        } else if (mode == "OTP") {
+                            Text("Verify Your Email", color = GoldAccent, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
+                            Text(
+                                text = "Enter the 6-digit code sent to ${AccountManager.maskEmail(emailInput)}",
+                                color = TextPrimary,
+                                fontSize = 13.sp
+                            )
+                            val expMin = otpExpirySeconds / 60
+                            val expSec = otpExpirySeconds % 60
+                            Text(
+                                text = if (otpExpirySeconds > 0) {
+                                    String.format(java.util.Locale.US, "Code expires in %02d:%02d • Max 5 attempts", expMin, expSec)
+                                } else {
+                                    "Code expired — tap Resend OTP to receive a fresh 6-digit code"
+                                },
+                                color = if (otpExpirySeconds > 0) TextSecondary else StatusThreat,
+                                fontSize = 11.sp
+                            )
+                            OutlinedTextField(
+                                value = otpInput,
+                                onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) otpInput = it },
+                                label = { Text("6-Digit Verification OTP") },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = GoldAccent) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                enabled = !isBusy && otpInput.length == 6,
+                                onClick = {
+                                    scope.launch {
+                                        isBusy = true
+                                        val res = withContext(Dispatchers.IO) {
+                                            accountManager.verifyOtp(emailInput, otpInput, purpose = otpPurpose)
+                                        }
+                                        isBusy = false
+                                        statusMessage = res.message
+                                        isError = !res.success
+                                        if (res.success) {
+                                            qaOtpHint = null
+                                            otpExpirySeconds = 0
+                                            onStateChanged()
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                if (isBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = BgDarkest, strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text("Verify & Continue", fontWeight = FontWeight.Bold)
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    enabled = !isBusy && cooldownSeconds == 0,
+                                    onClick = {
+                                        scope.launch {
+                                            isBusy = true
+                                            val res = withContext(Dispatchers.IO) {
+                                                accountManager.sendOtp(emailInput, purpose = otpPurpose)
+                                            }
+                                            isBusy = false
+                                            statusMessage = res.message
+                                            isError = !res.success
+                                            qaOtpHint = res.qaTestOtp
+                                            if (res.success) {
+                                                cooldownSeconds = 60
+                                                otpExpirySeconds = 300
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1.2f)
+                                ) {
+                                    Text(
+                                        text = if (cooldownSeconds > 0) "Resend (${cooldownSeconds}s)" else "Resend OTP",
+                                        color = GoldAccent,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                OutlinedButton(
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        mode = "REGISTER"
+                                        otpInput = ""
+                                        otpExpirySeconds = 0
+                                        statusMessage = null
+                                        isError = false
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Change Email", color = TextSecondary, fontSize = 12.sp)
+                                }
+                            }
                         } else {
                             if (mode == "REGISTER") {
                                 OutlinedTextField(
                                     value = displayNameInput,
                                     onValueChange = { displayNameInput = it },
-                                    label = { Text("Display Name (Optional)") },
+                                    label = { Text("Full Name") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
                             }
 
-                            if (mode != "OTP") {
+                            OutlinedTextField(
+                                value = passwordInput,
+                                onValueChange = { passwordInput = it },
+                                label = { Text(if (mode == "RESET") "New Password (min 8 chars)" else "Password (min 8 chars)") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            if (mode == "REGISTER") {
                                 OutlinedTextField(
-                                    value = passwordInput,
-                                    onValueChange = { passwordInput = it },
-                                    label = { Text(if (mode == "RESET") "New Password (min 8 chars)" else "Password") },
+                                    value = confirmPasswordInput,
+                                    onValueChange = { confirmPasswordInput = it },
+                                    label = { Text("Confirm Password") },
                                     visualTransformation = PasswordVisualTransformation(),
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
@@ -399,7 +518,7 @@ fun AuthScreen(
                                 }
                             }
 
-                            if (mode == "OTP" || mode == "RESET") {
+                            if (mode == "RESET") {
                                 OutlinedTextField(
                                     value = otpInput,
                                     onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) otpInput = it },
@@ -414,6 +533,16 @@ fun AuthScreen(
                                 enabled = !isBusy,
                                 onClick = {
                                     scope.launch {
+                                        if (mode == "REGISTER") {
+                                            val validationErr = AccountManager.validateRegistrationInputs(
+                                                displayNameInput, emailInput, passwordInput, confirmPasswordInput
+                                            )
+                                            if (validationErr != null) {
+                                                statusMessage = validationErr
+                                                isError = true
+                                                return@launch
+                                            }
+                                        }
                                         isBusy = true
                                         when (mode) {
                                             "REGISTER" -> {
@@ -425,8 +554,10 @@ fun AuthScreen(
                                                 qaOtpHint = res.qaTestOtp
                                                 if (res.success) {
                                                     otpPurpose = "verify_email"
+                                                    otpInput = ""
                                                     mode = "OTP"
                                                     cooldownSeconds = 60
+                                                    otpExpirySeconds = 300
                                                 }
                                             }
                                             "LOGIN" -> {
@@ -437,19 +568,10 @@ fun AuthScreen(
                                                 isError = !res.success
                                                 if (res.requiresEmailVerification) {
                                                     otpPurpose = "verify_email"
+                                                    otpInput = ""
                                                     mode = "OTP"
+                                                    otpExpirySeconds = 300
                                                 } else if (res.success) {
-                                                    onStateChanged()
-                                                }
-                                            }
-                                            "OTP" -> {
-                                                val res = withContext(Dispatchers.IO) {
-                                                    accountManager.verifyOtp(emailInput, otpInput, purpose = otpPurpose)
-                                                }
-                                                statusMessage = res.message
-                                                isError = !res.success
-                                                if (res.success) {
-                                                    qaOtpHint = null
                                                     onStateChanged()
                                                 }
                                             }
@@ -468,7 +590,10 @@ fun AuthScreen(
                                                     statusMessage = res.message
                                                     isError = !res.success
                                                     qaOtpHint = res.qaTestOtp
-                                                    if (res.success) cooldownSeconds = 60
+                                                    if (res.success) {
+                                                        cooldownSeconds = 60
+                                                        otpExpirySeconds = 300
+                                                    }
                                                 }
                                             }
                                         }
@@ -478,37 +603,18 @@ fun AuthScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                                 modifier = Modifier.fillMaxWidth().height(48.dp)
                             ) {
+                                if (isBusy) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = BgDarkest, strokeWidth = 2.dp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
                                 Text(
                                     when (mode) {
-                                        "REGISTER" -> "Create Free Account & Send OTP"
-                                        "OTP" -> "Verify 6-Digit OTP"
+                                        "REGISTER" -> "Create Account"
                                         "RESET" -> if (otpInput.length == 6) "Confirm Password Reset" else "Send Reset OTP"
                                         else -> "Sign In with Password"
                                     },
                                     fontWeight = FontWeight.Bold
                                 )
-                            }
-
-                            if (mode == "OTP") {
-                                OutlinedButton(
-                                    enabled = !isBusy && cooldownSeconds == 0,
-                                    onClick = {
-                                        scope.launch {
-                                            isBusy = true
-                                            val res = withContext(Dispatchers.IO) {
-                                                accountManager.sendOtp(emailInput, purpose = otpPurpose)
-                                            }
-                                            isBusy = false
-                                            statusMessage = res.message
-                                            isError = !res.success
-                                            qaOtpHint = res.qaTestOtp
-                                            if (res.success) cooldownSeconds = 60
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(if (cooldownSeconds > 0) "Resend OTP in ${cooldownSeconds}s" else "Resend OTP", color = GoldAccent)
-                                }
                             }
                         }
 

@@ -215,4 +215,77 @@ class BfxVfxAndDashboardTest {
             worker.join(1000)
         }
     }
+
+    @Test
+    fun `registration validation email masking and register-to-otp session flow work end to end`() {
+        assertEquals("al***@gmail.com", AccountManager.maskEmail("alice@gmail.com"))
+        assertEquals("a***@b.com", AccountManager.maskEmail("a@b.com"))
+
+        assertNotNull(AccountManager.validateRegistrationInputs("A", "alice@gmail.com", "Strong#123", "Strong#123"))
+        assertNotNull(AccountManager.validateRegistrationInputs("Alice", "bad-email", "Strong#123", "Strong#123"))
+        assertNotNull(AccountManager.validateRegistrationInputs("Alice", "alice@gmail.com", "short", "short"))
+        assertNotNull(AccountManager.validateRegistrationInputs("Alice", "alice@gmail.com", "Strong#123", "Different#1"))
+        assertEquals(null, AccountManager.validateRegistrationInputs("Alice", "alice@gmail.com", "Strong#123", "Strong#123"))
+
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val worker = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try { server.accept() } catch (_: Exception) { break }
+                try {
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                    val requestLine = reader.readLine() ?: ""
+                    var contentLen = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.lowercase().startsWith("content-length:")) {
+                            contentLen = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) {
+                        val buf = CharArray(contentLen)
+                        var read = 0
+                        while (read < contentLen) {
+                            val r = reader.read(buf, read, contentLen - read)
+                            if (r <= 0) break
+                            read += r
+                        }
+                    }
+                    val respBody = when {
+                        requestLine.contains("/api/v1/auth/register") ->
+                            """{"email":"alice@gmail.com","email_verified":false,"otp_dispatched":true,"delivery_mode":"RESEND_LIVE","message":"OTP sent."}"""
+                        requestLine.contains("/api/v1/auth/otp/verify") ->
+                            """{"verified":true,"session_token":"sess_reg_ok_999","user":{"email":"alice@gmail.com","display_name":"Alice","email_verified":true},"subscription":{"tier":"FREE"}}"""
+                        else -> """{"valid":true}"""
+                    }
+                    val bodyBytes = respBody.toByteArray(Charsets.UTF_8)
+                    val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().use { out ->
+                        out.write(headers.toByteArray(Charsets.UTF_8))
+                        out.write(bodyBytes)
+                        out.flush()
+                    }
+                } finally {
+                    try { sock.close() } catch (_: Exception) {}
+                }
+            }
+        }
+        try {
+            val mgr = AccountManager(context = null, backendUrlOverride = "http://127.0.0.1:${server.localPort}")
+            val regRes = mgr.register("alice@gmail.com", "Strong#123", "Alice")
+            assertTrue(regRes.success)
+            assertTrue(regRes.requiresEmailVerification)
+            assertFalse(mgr.isSignedIn())
+
+            val verRes = mgr.verifyOtp("alice@gmail.com", "123456", purpose = "verify_email")
+            assertTrue(verRes.success)
+            assertTrue(mgr.isSignedIn())
+            assertTrue(mgr.canExecuteProtectedOperation())
+        } finally {
+            running.set(false)
+            try { server.close() } catch (_: Exception) {}
+            worker.join(1000)
+        }
+    }
 }
