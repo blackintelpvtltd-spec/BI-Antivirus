@@ -199,6 +199,32 @@ class AccountManager(
         const val LOGIN_MAX_FAILS = 5
         const val LOGIN_LOCKOUT_MS = 5 * 60 * 1000L
 
+        val CANONICAL_PAYMENT_LINKS: Map<String, String> = mapOf(
+            "trial_7d" to "https://rzp.io/rzp/aAOKXgPb",
+            "premium_monthly" to "https://rzp.io/rzp/YLdek4E",
+            "premium_3_months" to "https://rzp.io/rzp/M3uHlvi",
+            "premium_6_months" to "https://rzp.io/rzp/hHD7XNK"
+        )
+
+        fun resolveExpectedPaymentLinkUrl(planId: String): String? =
+            CANONICAL_PAYMENT_LINKS[planId.trim()]
+
+        fun validatePaymentLinkResponse(planId: String, returnedUrl: String): Pair<Boolean, String> {
+            val expected = resolveExpectedPaymentLinkUrl(planId)
+                ?: return false to "Unknown subscription plan ($planId)."
+            val clean = returnedUrl.trim()
+            if (clean.isBlank()) {
+                return false to "Payment link URL was empty. Please try again."
+            }
+            if (!clean.startsWith("https://rzp.io/rzp/")) {
+                return false to "Invalid payment link URL returned by server."
+            }
+            if (clean != expected) {
+                return false to "Payment link mismatch for $planId. Blocked for your safety."
+            }
+            return true to clean
+        }
+
         private val EMAIL_REGEX = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$")
         val GUEST_ALLOWED_SCREENS = setOf("DASHBOARD", "LICENSE", "AUTH")
 
@@ -358,7 +384,8 @@ class AccountManager(
         method: String,
         path: String,
         payload: JSONObject? = null,
-        bearerToken: String = ""
+        bearerToken: String = "",
+        timeoutMs: Int = 8000
     ): Pair<Int, JSONObject> {
         val base = getBackendBaseUrl()
         if (base.isBlank()) {
@@ -367,8 +394,8 @@ class AccountManager(
         return try {
             val conn = (URL("$base$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = method
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 setRequestProperty("Accept", "application/json")
                 if (bearerToken.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer $bearerToken")
@@ -864,24 +891,72 @@ class AccountManager(
         return PaymentHistoryResult(true, items)
     }
 
+    fun fetchPaymentLinkCatalog(): Pair<Boolean, List<PaymentLinkPlan>> {
+        if (getBackendBaseUrl().isBlank()) return false to emptyList()
+        val (code, json) = httpJsonRequest("GET", "/api/v1/payments/links", timeoutMs = 15000)
+        if (code !in 200..299) return false to emptyList()
+        val arr = json.optJSONArray("links") ?: return false to emptyList()
+        val out = mutableListOf<PaymentLinkPlan>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val pid = obj.optString("plan_id", "").trim()
+            val url = obj.optString("payment_link_url", "").trim()
+            val (valid, _) = validatePaymentLinkResponse(pid, url)
+            if (!valid) continue
+            out.add(
+                PaymentLinkPlan(
+                    planId = pid,
+                    name = obj.optString("name", pid),
+                    priceDisplay = obj.optString("price_display", ""),
+                    amountPaise = obj.optInt("amount_paise", 0),
+                    durationDays = obj.optInt("duration_days", 0),
+                    paymentLinkId = obj.optString("payment_link_id", ""),
+                    paymentLinkUrl = url,
+                    isTrial = obj.optBoolean("is_trial", false)
+                )
+            )
+        }
+        return out.isNotEmpty() to out
+    }
+
     fun createPaymentLinkIntent(planId: String): PaymentLinkIntentResult {
+        val cleanPlanId = planId.trim()
+        if (resolveExpectedPaymentLinkUrl(cleanPlanId) == null) {
+            return PaymentLinkIntentResult(false, message = "Unknown subscription plan selected.")
+        }
         val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
         if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
             return PaymentLinkIntentResult(false, message = "Sign in to your BI Antivirus account before starting payment.")
         }
-        val body = JSONObject().put("plan_id", planId)
-        val (code, json) = httpJsonRequest("POST", "/api/v1/payments/link/intent", body, bearerToken = tok)
-        return if (code in 200..299) {
-            PaymentLinkIntentResult(
-                success = true,
-                planId = json.optString("plan_id", planId),
-                paymentLinkUrl = json.optString("payment_link_url", ""),
-                referenceId = json.optString("reference_id", ""),
-                message = json.optString("message", "Payment link ready. Premium activates after server webhook verification.")
-            )
-        } else {
-            PaymentLinkIntentResult(false, message = json.optString("error", "Unable to start payment link checkout."))
+        val body = JSONObject().put("plan_id", cleanPlanId)
+        var (code, json) = httpJsonRequest("POST", "/api/v1/payments/link/intent", body, bearerToken = tok, timeoutMs = 18000)
+        if (code == -1) {
+            val retry = httpJsonRequest("POST", "/api/v1/payments/link/intent", body, bearerToken = tok, timeoutMs = 18000)
+            code = retry.first
+            json = retry.second
         }
+        if (code == 401) {
+            return PaymentLinkIntentResult(false, message = "Your session expired. Please sign in again before paying.")
+        }
+        if (code !in 200..299) {
+            return PaymentLinkIntentResult(false, message = json.optString("error", "Unable to start payment link checkout (HTTP $code)."))
+        }
+        val returnedPlanId = json.optString("plan_id", cleanPlanId).trim()
+        if (returnedPlanId != cleanPlanId) {
+            return PaymentLinkIntentResult(false, message = "Server returned mismatched plan ($returnedPlanId). Checkout aborted.")
+        }
+        val rawUrl = json.optString("payment_link_url", "").trim()
+        val (validUrl, urlOrErr) = validatePaymentLinkResponse(cleanPlanId, rawUrl)
+        if (!validUrl) {
+            return PaymentLinkIntentResult(false, message = urlOrErr)
+        }
+        return PaymentLinkIntentResult(
+            success = true,
+            planId = cleanPlanId,
+            paymentLinkUrl = urlOrErr,
+            referenceId = json.optString("reference_id", ""),
+            message = json.optString("message", "Payment link ready. Premium activates after server webhook verification.")
+        )
     }
 
     fun fetchSupportInfo(): SupportInfoResult {

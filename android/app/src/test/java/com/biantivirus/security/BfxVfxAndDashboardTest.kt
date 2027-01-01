@@ -1,6 +1,7 @@
 package com.biantivirus.security
 
 import androidx.compose.ui.graphics.Color
+import com.biantivirus.security.core.AccountManager
 import com.biantivirus.security.storage.PreferencesManager
 import com.biantivirus.security.ui.components.APPROVED_PREMIUM_PLANS
 import com.biantivirus.security.ui.theme.BfxTransitions
@@ -8,9 +9,15 @@ import com.biantivirus.security.ui.theme.VfxCapabilities
 import com.biantivirus.security.ui.theme.VfxTier
 import com.biantivirus.security.ui.theme.resolveBIThemePalette
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 
 class BfxVfxAndDashboardTest {
 
@@ -91,5 +98,121 @@ class BfxVfxAndDashboardTest {
         assertEquals("₹249", byId["premium_3_months"]?.discountedPrice)
         assertEquals("https://rzp.io/rzp/hHD7XNK", byId["premium_6_months"]?.paymentLinkUrl)
         assertEquals("₹399", byId["premium_6_months"]?.discountedPrice)
+    }
+
+    @Test
+    fun `payment link validation rejects empty invalid and cross-plan urls`() {
+        AccountManager.CANONICAL_PAYMENT_LINKS.forEach { (planId, expectedUrl) ->
+            val (ok, res) = AccountManager.validatePaymentLinkResponse(planId, expectedUrl)
+            assertTrue(ok)
+            assertEquals(expectedUrl, res)
+        }
+        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "http://rzp.io/rzp/aAOKXgPb").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "https://rzp.io/rzp/YLdek4E").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://rzp.io/rzp/hHD7XNK").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("unknown_plan", "https://rzp.io/rzp/aAOKXgPb").first)
+    }
+
+    @Test
+    fun `createPaymentLinkIntent verifies all four plans and handles api errors and mismatches`() {
+        var nextStatus = 200
+        var nextBody = ""
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val worker = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try { server.accept() } catch (_: Exception) { break }
+                try {
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                    val requestLine = reader.readLine() ?: ""
+                    var contentLen = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.lowercase().startsWith("content-length:")) {
+                            contentLen = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) {
+                        val buf = CharArray(contentLen)
+                        var read = 0
+                        while (read < contentLen) {
+                            val r = reader.read(buf, read, contentLen - read)
+                            if (r <= 0) break
+                            read += r
+                        }
+                    }
+                    val (code, respBody) = when {
+                        requestLine.contains("/api/v1/auth/login") ->
+                            200 to """{"session_token":"tok_test_123","user":{"email":"u@example.com","email_verified":true},"subscription":{"tier":"FREE"}}"""
+                        requestLine.contains("/api/v1/payments/links") ->
+                            200 to """
+                                {"links":[
+                                  {"plan_id":"trial_7d","name":"Trial","price_display":"₹1","amount_paise":100,"duration_days":7,"payment_link_id":"aAOKXgPb","payment_link_url":"https://rzp.io/rzp/aAOKXgPb","is_trial":true},
+                                  {"plan_id":"premium_monthly","name":"Monthly","price_display":"₹99","amount_paise":9900,"duration_days":30,"payment_link_id":"YLdek4E","payment_link_url":"https://rzp.io/rzp/YLdek4E","is_trial":false},
+                                  {"plan_id":"premium_3_months","name":"3M","price_display":"₹249","amount_paise":24900,"duration_days":90,"payment_link_id":"M3uHlvi","payment_link_url":"https://rzp.io/rzp/M3uHlvi","is_trial":false},
+                                  {"plan_id":"premium_6_months","name":"6M","price_display":"₹399","amount_paise":39900,"duration_days":180,"payment_link_id":"hHD7XNK","payment_link_url":"https://rzp.io/rzp/hHD7XNK","is_trial":false}
+                                ]}
+                            """.trimIndent()
+                        else -> nextStatus to nextBody
+                    }
+                    val bodyBytes = respBody.toByteArray(Charsets.UTF_8)
+                    val headers = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().use { out ->
+                        out.write(headers.toByteArray(Charsets.UTF_8))
+                        out.write(bodyBytes)
+                        out.flush()
+                    }
+                } finally {
+                    try { sock.close() } catch (_: Exception) {}
+                }
+            }
+        }
+        try {
+            val baseUrl = "http://127.0.0.1:${server.localPort}"
+            val mgr = AccountManager(context = null, backendUrlOverride = baseUrl)
+            assertTrue(mgr.login("u@example.com", "Pass1234!").success)
+
+            val (catOk, cat) = mgr.fetchPaymentLinkCatalog()
+            assertTrue(catOk)
+            assertEquals(4, cat.size)
+
+            AccountManager.CANONICAL_PAYMENT_LINKS.forEach { (pid, expectedUrl) ->
+                nextStatus = 200
+                nextBody = """{"plan_id":"$pid","payment_link_url":"$expectedUrl","reference_id":"REF-$pid"}"""
+                val res = mgr.createPaymentLinkIntent(pid)
+                assertTrue("Expected success for $pid: ${res.message}", res.success)
+                assertEquals(expectedUrl, res.paymentLinkUrl)
+            }
+
+            // Cross-plan wrong URL must be blocked
+            nextStatus = 200
+            nextBody = """{"plan_id":"premium_monthly","payment_link_url":"https://rzp.io/rzp/hHD7XNK","reference_id":"REF-BAD"}"""
+            assertFalse(mgr.createPaymentLinkIntent("premium_monthly").success)
+
+            // Empty JSON response must be blocked
+            nextStatus = 200
+            nextBody = "{}"
+            assertFalse(mgr.createPaymentLinkIntent("premium_monthly").success)
+
+            // API 400 error (e.g. trial abuse)
+            nextStatus = 400
+            nextBody = """{"error":"Trial already used."}"""
+            val err400 = mgr.createPaymentLinkIntent("trial_7d")
+            assertFalse(err400.success)
+            assertTrue(err400.message.contains("Trial already used"))
+
+            // API 401 expired session
+            nextStatus = 401
+            nextBody = """{"error":"Authentication required."}"""
+            val err401 = mgr.createPaymentLinkIntent("premium_monthly")
+            assertFalse(err401.success)
+            assertTrue(err401.message.contains("session expired", ignoreCase = true))
+        } finally {
+            running.set(false)
+            try { server.close() } catch (_: Exception) {}
+            worker.join(1000)
+        }
     }
 }

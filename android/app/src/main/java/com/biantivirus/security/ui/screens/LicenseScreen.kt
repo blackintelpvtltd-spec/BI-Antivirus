@@ -17,6 +17,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,7 +52,7 @@ fun LicenseScreen(
     onSupportClick: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
-    var keyInput by remember { mutableStateOf("") }
+    var keyInput by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val acctMgr = remember(context, accountManager) { accountManager ?: AccountManager(context) }
@@ -60,6 +61,46 @@ fun LicenseScreen(
     var plans by remember { mutableStateOf<List<SubscriptionPlanInfo>>(emptyList()) }
     var history by remember { mutableStateOf<List<PaymentHistoryItem>>(emptyList()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var paymentBannerIsError by remember { mutableStateOf(false) }
+    var activePaymentPlanId by remember { mutableStateOf<String?>(null) }
+
+    fun launchPlanPayment(planId: String) {
+        if (isGuest) {
+            onRequireAuthClick()
+            return
+        }
+        if (activePaymentPlanId != null) return
+        scope.launch {
+            activePaymentPlanId = planId
+            paymentBannerIsError = false
+            statusMessage = "Preparing secure Razorpay payment link..."
+            try {
+                val intentRes = withContext(Dispatchers.IO) {
+                    acctMgr.createPaymentLinkIntent(planId)
+                }
+                if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(intentRes.paymentLinkUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        context.startActivity(browserIntent)
+                        paymentBannerIsError = false
+                        statusMessage = "Payment link opened (${intentRes.referenceId}). Premium activates only after server webhook confirmation — tap Refresh after paying."
+                    } catch (_: Exception) {
+                        paymentBannerIsError = true
+                        statusMessage = "No browser app found to open Razorpay link: ${intentRes.paymentLinkUrl}"
+                    }
+                    val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+                    if (h.success) history = h.items
+                } else {
+                    paymentBannerIsError = true
+                    statusMessage = intentRes.message.ifBlank { "Unable to open payment link. Please try again." }
+                }
+            } finally {
+                activePaymentPlanId = null
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -165,6 +206,19 @@ fun LicenseScreen(
             Text("PREMIUM SUBSCRIPTION PLANS", color = GoldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(4.dp))
             Text("Swipe horizontally to compare durations. Auto-renewal is disabled.", color = TextSecondary, fontSize = 11.sp)
+            statusMessage?.let { msg ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (paymentBannerIsError) StatusDanger.copy(alpha = 0.14f) else BgElevated)
+                        .border(1.dp, if (paymentBannerIsError) StatusDanger else GoldAccent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(msg, color = if (paymentBannerIsError) StatusDanger else GoldAccent, fontSize = 11.sp)
+                }
+            }
             Spacer(modifier = Modifier.height(10.dp))
 
             LazyRow(
@@ -201,32 +255,23 @@ fun LicenseScreen(
                             Text("• OEM Shield + Rocket Boost", color = TextPrimary, fontSize = 11.sp)
                             Text("• Performance Center", color = TextPrimary, fontSize = 11.sp)
                             Spacer(modifier = Modifier.height(4.dp))
+                            val isOpeningThis = activePaymentPlanId == plan.id
                             Button(
-                                onClick = {
-                                    if (isGuest) {
-                                        onRequireAuthClick()
-                                    } else {
-                                        scope.launch {
-                                            val intentRes = withContext(Dispatchers.IO) {
-                                                acctMgr.createPaymentLinkIntent(plan.id)
-                                            }
-                                            if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
-                                                statusMessage = "Payment link opened (${intentRes.referenceId}). Premium activates only after server webhook confirmation — tap Refresh Status after paying."
-                                                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(intentRes.paymentLinkUrl))
-                                                context.startActivity(browserIntent)
-                                                val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
-                                                history = h.items
-                                            } else {
-                                                statusMessage = intentRes.message
-                                            }
-                                        }
-                                    }
-                                },
+                                enabled = activePaymentPlanId == null,
+                                onClick = { launchPlanPayment(plan.id) },
                                 colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(if (isGuest) "Sign In to Pay" else "Pay Now • ${plan.discountedPrice}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = when {
+                                        isGuest -> "Sign In to Pay"
+                                        isOpeningThis -> "Opening..."
+                                        else -> "Pay Now • ${plan.discountedPrice}"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -256,29 +301,20 @@ fun LicenseScreen(
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Button(
-                        onClick = {
-                            if (isGuest) {
-                                onRequireAuthClick()
-                            } else {
-                                scope.launch {
-                                    val intentRes = withContext(Dispatchers.IO) {
-                                        acctMgr.createPaymentLinkIntent("trial_7d")
-                                    }
-                                    if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
-                                        statusMessage = "₹1 Trial link opened (${intentRes.referenceId}). Premium activates only after Razorpay webhook verification."
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(intentRes.paymentLinkUrl)))
-                                        val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
-                                        history = h.items
-                                    } else {
-                                        statusMessage = intentRes.message
-                                    }
-                                }
-                            }
-                        },
+                        enabled = activePaymentPlanId == null,
+                        onClick = { launchPlanPayment("trial_7d") },
                         colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text(if (isGuest) "Sign In" else "Pay ₹1", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = when {
+                                isGuest -> "Sign In"
+                                activePaymentPlanId == "trial_7d" -> "Opening..."
+                                else -> "Pay ₹1"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }

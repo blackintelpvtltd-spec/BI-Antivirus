@@ -88,6 +88,25 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertFalse(self.accounts.login("alice@example.com", "OldPass#123", now_ts=now + 520)[0])
         self.assertTrue(self.accounts.login("alice@example.com", "NewPass#456", now_ts=now + 525)[0])
 
+    def test_all_four_payment_link_intents_and_catalog(self):
+        now = 1_700_000_000.0
+        tok = self._register_and_login("plans@example.com", now=now)
+        expected = {
+            "trial_7d": ("https://rzp.io/rzp/aAOKXgPb", 100),
+            "premium_monthly": ("https://rzp.io/rzp/YLdek4E", 9900),
+            "premium_3_months": ("https://rzp.io/rzp/M3uHlvi", 24900),
+            "premium_6_months": ("https://rzp.io/rzp/hHD7XNK", 39900),
+        }
+        catalog = {c["plan_id"]: c for c in self.subs.get_payment_link_catalog()}
+        self.assertEqual(set(expected.keys()), set(catalog.keys()))
+        for pid, (exp_url, exp_paise) in expected.items():
+            self.assertEqual(exp_url, catalog[pid]["payment_link_url"])
+            self.assertEqual(exp_paise, catalog[pid]["amount_paise"])
+            ok, intent = self.subs.create_payment_link_intent(tok, pid, now_ts=now + 10)
+            self.assertTrue(ok, intent)
+            self.assertEqual(exp_url, intent["payment_link_url"])
+            self.assertEqual(exp_paise, intent["amount_paise"])
+
     def test_payment_link_webhook_lifecycle_security_and_trial_abuse(self):
         now = 1_700_000_000.0
         tok = self._register_and_login("buyer@example.com", now=now)

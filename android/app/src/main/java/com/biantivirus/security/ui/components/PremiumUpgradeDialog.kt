@@ -125,7 +125,7 @@ fun PremiumUpgradeDialog(
                         Icon(Icons.Default.Star, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "7-Day Paid Trial: ₹1 for 7 days (paid trial, not a ₹0 free trial). Checkout disabled pending activation.",
+                            text = "7-Day Paid Trial: ₹1 for 7 days (one-time per account). Tap Upgrade to view plans and Razorpay links.",
                             color = TextSecondary,
                             fontSize = 11.sp
                         )
