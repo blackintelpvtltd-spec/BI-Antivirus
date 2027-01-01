@@ -68,6 +68,7 @@ data class SubscriptionStateResult(
     val status: String = "FREE", // FREE, PENDING, ACTIVE, PAST_DUE, CANCELLED, EXPIRED
     val tier: String = "FREE",
     val planId: String = "free",
+    val activatedAt: Double = 0.0,
     val expiresAt: Double = 0.0,
     val cancelAtPeriodEnd: Boolean = false,
     val renewalReminderDue: Boolean = false,
@@ -83,6 +84,59 @@ data class RazorpayOrderResult(
     val message: String = ""
 )
 
+data class PaymentLinkPlan(
+    val planId: String,
+    val name: String,
+    val priceDisplay: String,
+    val amountPaise: Int,
+    val durationDays: Int,
+    val paymentLinkId: String,
+    val paymentLinkUrl: String,
+    val isTrial: Boolean = false
+)
+
+data class PaymentLinkIntentResult(
+    val success: Boolean,
+    val planId: String = "",
+    val paymentLinkUrl: String = "",
+    val referenceId: String = "",
+    val message: String = ""
+)
+
+data class SupportFaqItem(
+    val id: String,
+    val category: String,
+    val question: String,
+    val answer: String
+)
+
+data class SupportReplyItem(
+    val id: Int,
+    val senderRole: String,
+    val senderEmail: String,
+    val message: String,
+    val createdAt: Double
+)
+
+data class SupportTicketItem(
+    val ticketCode: String,
+    val category: String,
+    val subject: String,
+    val description: String,
+    val paymentRef: String,
+    val status: String,
+    val createdAt: Double,
+    val updatedAt: Double,
+    val replies: List<SupportReplyItem> = emptyList()
+)
+
+data class SupportInfoResult(
+    val success: Boolean,
+    val supportContact: String? = null,
+    val faqs: List<SupportFaqItem> = emptyList(),
+    val message: String = ""
+)
+
 data class PaymentHistoryItem(
     val orderId: String,
     val paymentId: String,
@@ -91,7 +145,9 @@ data class PaymentHistoryItem(
     val currency: String,
     val method: String,
     val status: String,
-    val createdAt: Double
+    val createdAt: Double,
+    val paymentLinkId: String = "",
+    val receiptId: String = ""
 )
 
 data class PaymentHistoryResult(
@@ -718,6 +774,7 @@ class AccountManager(
             status = json.optString("status", "FREE"),
             tier = tier,
             planId = json.optString("plan_id", "free"),
+            activatedAt = json.optDouble("activated_at", 0.0),
             expiresAt = json.optDouble("expires_at", 0.0),
             cancelAtPeriodEnd = json.optBoolean("cancel_at_period_end", false),
             renewalReminderDue = json.optBoolean("renewal_reminder_due", false),
@@ -798,11 +855,130 @@ class AccountManager(
                     currency = obj.optString("currency", "INR"),
                     method = obj.optString("method", ""),
                     status = obj.optString("status", ""),
-                    createdAt = obj.optDouble("created_at", 0.0)
+                    createdAt = obj.optDouble("created_at", 0.0),
+                    paymentLinkId = obj.optString("payment_link_id", ""),
+                    receiptId = obj.optString("receipt_id", "")
                 )
             )
         }
         return PaymentHistoryResult(true, items)
+    }
+
+    fun createPaymentLinkIntent(planId: String): PaymentLinkIntentResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return PaymentLinkIntentResult(false, message = "Sign in to your BI Antivirus account before starting payment.")
+        }
+        val body = JSONObject().put("plan_id", planId)
+        val (code, json) = httpJsonRequest("POST", "/api/v1/payments/link/intent", body, bearerToken = tok)
+        return if (code in 200..299) {
+            PaymentLinkIntentResult(
+                success = true,
+                planId = json.optString("plan_id", planId),
+                paymentLinkUrl = json.optString("payment_link_url", ""),
+                referenceId = json.optString("reference_id", ""),
+                message = json.optString("message", "Payment link ready. Premium activates after server webhook verification.")
+            )
+        } else {
+            PaymentLinkIntentResult(false, message = json.optString("error", "Unable to start payment link checkout."))
+        }
+    }
+
+    fun fetchSupportInfo(): SupportInfoResult {
+        if (getBackendBaseUrl().isBlank()) {
+            return SupportInfoResult(
+                success = false,
+                faqs = listOf(
+                    SupportFaqItem("account_login", "Account & Login", "How do I sign in?", "Use your email and 6-digit OTP or password on the Login screen."),
+                    SupportFaqItem("password_recovery", "Password Recovery", "How do I reset my password?", "Tap Forgot Password? on the Login screen to verify an OTP and set a new password."),
+                    SupportFaqItem("payment_pending", "Payment & Activation", "Payment succeeded but Premium not active?", "Tap Refresh Status on Subscription Plans, or submit a Support Ticket after signing in.")
+                )
+            )
+        }
+        val (code, json) = httpJsonRequest("GET", "/api/v1/support/info")
+        if (code !in 200..299) return SupportInfoResult(false, message = json.optString("error", "Unable to load FAQs."))
+        val arr = json.optJSONArray("faqs")
+        val faqs = mutableListOf<SupportFaqItem>()
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                faqs.add(
+                    SupportFaqItem(
+                        id = obj.optString("id", ""),
+                        category = obj.optString("category", ""),
+                        question = obj.optString("question", ""),
+                        answer = obj.optString("answer", "")
+                    )
+                )
+            }
+        }
+        val contact = if (json.isNull("support_contact")) null else json.optString("support_contact", "").ifBlank { null }
+        return SupportInfoResult(true, supportContact = contact, faqs = faqs)
+    }
+
+    fun fetchSupportTickets(): Pair<Boolean, List<SupportTicketItem>> {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) return false to emptyList()
+        val (code, json) = httpJsonRequest("GET", "/api/v1/support/tickets", bearerToken = tok)
+        if (code !in 200..299) return false to emptyList()
+        val arr = json.optJSONArray("tickets") ?: return true to emptyList()
+        val out = mutableListOf<SupportTicketItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val repArr = obj.optJSONArray("replies")
+            val replies = mutableListOf<SupportReplyItem>()
+            if (repArr != null) {
+                for (j in 0 until repArr.length()) {
+                    val rObj = repArr.optJSONObject(j) ?: continue
+                    replies.add(
+                        SupportReplyItem(
+                            id = rObj.optInt("id", 0),
+                            senderRole = rObj.optString("sender_role", "ADMIN"),
+                            senderEmail = rObj.optString("sender_email", ""),
+                            message = rObj.optString("message", ""),
+                            createdAt = rObj.optDouble("created_at", 0.0)
+                        )
+                    )
+                }
+            }
+            out.add(
+                SupportTicketItem(
+                    ticketCode = obj.optString("ticket_code", ""),
+                    category = obj.optString("category", ""),
+                    subject = obj.optString("subject", ""),
+                    description = obj.optString("description", ""),
+                    paymentRef = obj.optString("payment_ref", ""),
+                    status = obj.optString("status", "OPEN"),
+                    createdAt = obj.optDouble("created_at", 0.0),
+                    updatedAt = obj.optDouble("updated_at", 0.0),
+                    replies = replies
+                )
+            )
+        }
+        return true to out
+    }
+
+    fun createSupportTicket(
+        category: String,
+        subject: String,
+        description: String,
+        paymentRef: String = ""
+    ): Pair<Boolean, String> {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return false to "Sign in to submit a support ticket."
+        }
+        val body = JSONObject()
+            .put("category", category)
+            .put("subject", subject)
+            .put("description", description)
+            .put("payment_ref", paymentRef)
+        val (code, json) = httpJsonRequest("POST", "/api/v1/support/tickets", body, bearerToken = tok)
+        return if (code in 200..299) {
+            true to "Support ticket ${json.optString("ticket_code", "")} created (${json.optString("status", "OPEN")})."
+        } else {
+            false to json.optString("error", "Unable to create support ticket.")
+        }
     }
 
     fun fetchUsageStatus(): UsageLimitStatus {

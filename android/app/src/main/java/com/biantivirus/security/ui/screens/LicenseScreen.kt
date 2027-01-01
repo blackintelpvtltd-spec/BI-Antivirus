@@ -1,5 +1,7 @@
 package com.biantivirus.security.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -45,7 +47,8 @@ fun LicenseScreen(
     onBackClick: () -> Unit,
     accountManager: AccountManager? = null,
     isGuest: Boolean = false,
-    onRequireAuthClick: () -> Unit = {}
+    onRequireAuthClick: () -> Unit = {},
+    onSupportClick: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     var keyInput by remember { mutableStateOf("") }
@@ -200,14 +203,30 @@ fun LicenseScreen(
                             Spacer(modifier = Modifier.height(4.dp))
                             Button(
                                 onClick = {
-                                    statusMessage = "Payment activation is disabled (BI_PAYMENTS_LIVE_ENABLED=0). No charge was made."
+                                    if (isGuest) {
+                                        onRequireAuthClick()
+                                    } else {
+                                        scope.launch {
+                                            val intentRes = withContext(Dispatchers.IO) {
+                                                acctMgr.createPaymentLinkIntent(plan.id)
+                                            }
+                                            if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
+                                                statusMessage = "Payment link opened (${intentRes.referenceId}). Premium activates only after server webhook confirmation — tap Refresh Status after paying."
+                                                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(intentRes.paymentLinkUrl))
+                                                context.startActivity(browserIntent)
+                                                val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+                                                history = h.items
+                                            } else {
+                                                statusMessage = intentRes.message
+                                            }
+                                        }
+                                    }
                                 },
-                                enabled = false,
                                 colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("Checkout Disabled", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(if (isGuest) "Sign In to Pay" else "Pay Now • ${plan.discountedPrice}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -232,19 +251,34 @@ fun LicenseScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("7-DAY PAID TRIAL • ₹1", color = GoldAccent, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
-                        Text("Duration: 7 days • Paid trial (not a ₹0 free trial)", color = TextPrimary, fontSize = 12.sp)
-                        Text("Razorpay (Primary) & Cashfree (Backup) checkout disabled pending activation. No AutoPay.", color = TextSecondary, fontSize = 11.sp)
+                        Text("Duration: 7 days • One-time paid trial (anti-abuse protected)", color = TextPrimary, fontSize = 12.sp)
+                        Text("Opens official Razorpay Payment Link. Premium activates only after webhook verification.", color = TextSecondary, fontSize = 11.sp)
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Button(
                         onClick = {
-                            statusMessage = "₹1 trial checkout is disabled (BI_PAYMENTS_LIVE_ENABLED=0)."
+                            if (isGuest) {
+                                onRequireAuthClick()
+                            } else {
+                                scope.launch {
+                                    val intentRes = withContext(Dispatchers.IO) {
+                                        acctMgr.createPaymentLinkIntent("trial_7d")
+                                    }
+                                    if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
+                                        statusMessage = "₹1 Trial link opened (${intentRes.referenceId}). Premium activates only after Razorpay webhook verification."
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(intentRes.paymentLinkUrl)))
+                                        val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+                                        history = h.items
+                                    } else {
+                                        statusMessage = intentRes.message
+                                    }
+                                }
+                            }
                         },
-                        enabled = false,
                         colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("₹1 Trial", fontSize = 12.sp)
+                        Text(if (isGuest) "Sign In" else "Pay ₹1", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -358,34 +392,63 @@ fun LicenseScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("Account Plan State: ${subState.status}", color = GoldAccent, fontSize = 14.sp, style = MaterialTheme.typography.titleSmall)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Account Plan: ${subState.planId} (${subState.status})", color = GoldAccent, fontSize = 14.sp, style = MaterialTheme.typography.titleSmall)
+                            if (subState.activatedAt > 0.0) {
+                                val actFmt = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date((subState.activatedAt * 1000.0).toLong()))
+                                Text("Activated: $actFmt", color = TextSecondary, fontSize = 11.sp)
+                            }
                             if (subState.expiresAt > 0.0) {
                                 val fmt = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date((subState.expiresAt * 1000.0).toLong()))
                                 Text(
-                                    text = if (subState.cancelAtPeriodEnd) "Cancels at period end ($fmt)" else "Renews / Expires: $fmt",
+                                    text = if (subState.cancelAtPeriodEnd) "Cancels at period end ($fmt)" else "Expires: $fmt",
                                     color = TextSecondary,
                                     fontSize = 11.sp
                                 )
                             }
                         }
-                        if (subState.status == "ACTIVE" && !subState.cancelAtPeriodEnd) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(
                                 onClick = {
                                     scope.launch {
-                                        val res = withContext(Dispatchers.IO) { acctMgr.cancelSubscription() }
-                                        statusMessage = res.message
-                                        if (res.success) {
-                                            subState = withContext(Dispatchers.IO) { acctMgr.fetchSubscriptionState() }
-                                        }
+                                        subState = withContext(Dispatchers.IO) { acctMgr.fetchSubscriptionState() }
+                                        val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+                                        history = h.items
+                                        statusMessage = subState.message
                                     }
                                 },
-                                shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusThreat)
+                                shape = RoundedCornerShape(8.dp)
                             ) {
-                                Text("Cancel", fontSize = 12.sp)
+                                Text("Refresh", color = GoldAccent, fontSize = 11.sp)
+                            }
+                            if (subState.status == "ACTIVE" && !subState.cancelAtPeriodEnd) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) { acctMgr.cancelSubscription() }
+                                            statusMessage = res.message
+                                            if (res.success) {
+                                                subState = withContext(Dispatchers.IO) { acctMgr.fetchSubscriptionState() }
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = StatusThreat)
+                                ) {
+                                    Text("Cancel", fontSize = 11.sp)
+                                }
                             }
                         }
+                    }
+
+                    val pendingCount = history.count { it.status == "PENDING" }
+                    if (pendingCount > 0) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Pending Payments: $pendingCount — Waiting for Razorpay webhook confirmation.",
+                            color = StatusWarning,
+                            fontSize = 11.sp
+                        )
                     }
 
                     statusMessage?.let { msg ->
@@ -393,18 +456,33 @@ fun LicenseScreen(
                         Text(msg, color = GoldAccent, fontSize = 11.sp)
                     }
 
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onSupportClick,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Payment Issue or Pending? Open Help & Support", color = GoldAccent, fontSize = 12.sp)
+                    }
+
                     if (history.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = BorderSubtle)
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Recent Transactions & Receipts", color = TextSecondary, fontSize = 11.sp)
-                        history.take(5).forEach { item ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("${item.planId} (${item.method.uppercase()})", color = TextPrimary, fontSize = 11.sp)
-                                Text("${item.currency} ${item.amountPaise / 100.0} - ${item.status}", color = GoldAccent, fontSize = 11.sp)
+                        Text("Payment History & References", color = TextSecondary, fontSize = 11.sp)
+                        val txFmt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.US)
+                        history.take(8).forEach { item ->
+                            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("${item.planId} (${item.method.uppercase()})", color = TextPrimary, fontSize = 11.sp)
+                                    Text("${item.currency} ${item.amountPaise / 100.0} • ${item.status}", color = GoldAccent, fontSize = 11.sp)
+                                }
+                                val refText = item.paymentId.ifBlank { item.receiptId.ifBlank { item.orderId } }
+                                val dtText = if (item.createdAt > 0.0) txFmt.format(Date((item.createdAt * 1000.0).toLong())) else ""
+                                Text("Ref: $refText • $dtText", color = TextMuted, fontSize = 10.sp)
                             }
                         }
                     }

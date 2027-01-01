@@ -65,6 +65,7 @@ enum class CurrentScreen {
     PERFORMANCE_CENTER,
     QR_SCANNER,
     WIFI_SECURITY,
+    SUPPORT,
     AUTH
 }
 
@@ -597,12 +598,26 @@ class MainActivity : FragmentActivity() {
                         smartProgressPercent = smartProgressPercent,
                         recentScans = historyScans,
                         devicePosture = currentPosture,
+                        onSupportClick = {
+                            navigateTo(CurrentScreen.SUPPORT)
+                        },
                         onAccountClick = {
                             authInitialMode = "LOGIN"
                             authPromptReason = null
                             accountUiState = accountManager.getUiState(licenseSummary)
                             navigateTo(CurrentScreen.AUTH)
                         }
+                    )
+
+                    CurrentScreen.SUPPORT -> SupportScreen(
+                        accountManager = accountManager,
+                        isGuest = !accountManager.canExecuteProtectedOperation(),
+                        onRequireAuthClick = {
+                            pendingFeatureLabel = "Support Ticket Submission"
+                            guestAuthReturnScreen = CurrentScreen.SUPPORT
+                            showGuestAuthPrompt = true
+                        },
+                        onBackClick = { navigateBack() }
                     )
 
                     CurrentScreen.AUTH -> com.biantivirus.security.ui.screens.AuthScreen(
@@ -936,6 +951,9 @@ class MainActivity : FragmentActivity() {
                         LicenseScreen(
                             status = summary,
                             isGuest = !accountManager.canExecuteProtectedOperation(),
+                            onSupportClick = {
+                                navigateTo(CurrentScreen.SUPPORT)
+                            },
                             onRequireAuthClick = {
                                 pendingFeatureLabel = "License Activation"
                                 guestAuthReturnScreen = CurrentScreen.LICENSE

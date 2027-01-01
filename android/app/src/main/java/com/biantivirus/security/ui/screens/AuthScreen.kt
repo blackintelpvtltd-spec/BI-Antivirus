@@ -381,6 +381,24 @@ fun AuthScreen(
                                 )
                             }
 
+                            if (mode == "LOGIN") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(
+                                        onClick = {
+                                            mode = "RESET"
+                                            statusMessage = null
+                                            isError = false
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Forgot Password?", color = GoldAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+
                             if (mode == "OTP" || mode == "RESET") {
                                 OutlinedTextField(
                                     value = otpInput,

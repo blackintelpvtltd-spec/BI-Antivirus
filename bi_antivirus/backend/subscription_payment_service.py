@@ -30,6 +30,61 @@ SUPPORTED_PLATFORMS = ("android", "web", "ios")
 DEFAULT_GRACE_PERIOD_SECONDS = 3 * 86400
 RENEWAL_REMINDER_WINDOW_SECONDS = 7 * 86400
 
+RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
+    "trial_7d": {
+        "plan_id": "trial_7d",
+        "name": "BI Antivirus 7-Day Paid Trial",
+        "tier": "PREMIUM",
+        "amount_paise": 100,
+        "price_display": "₹1",
+        "currency": "INR",
+        "duration_days": 7,
+        "billing_period": "7_DAYS_TRIAL",
+        "payment_link_id": "aAOKXgPb",
+        "payment_link_url": "https://rzp.io/rzp/aAOKXgPb",
+        "is_trial": True,
+    },
+    "premium_monthly": {
+        "plan_id": "premium_monthly",
+        "name": "BI Antivirus Premium (Monthly)",
+        "tier": "PREMIUM",
+        "amount_paise": 9900,
+        "price_display": "₹99",
+        "currency": "INR",
+        "duration_days": 30,
+        "billing_period": "MONTHLY",
+        "payment_link_id": "YLdek4E",
+        "payment_link_url": "https://rzp.io/rzp/YLdek4E",
+        "is_trial": False,
+    },
+    "premium_3_months": {
+        "plan_id": "premium_3_months",
+        "name": "BI Antivirus Premium (3 Months)",
+        "tier": "PREMIUM",
+        "amount_paise": 24900,
+        "price_display": "₹249",
+        "currency": "INR",
+        "duration_days": 90,
+        "billing_period": "3_MONTHS",
+        "payment_link_id": "M3uHlvi",
+        "payment_link_url": "https://rzp.io/rzp/M3uHlvi",
+        "is_trial": False,
+    },
+    "premium_6_months": {
+        "plan_id": "premium_6_months",
+        "name": "BI Antivirus Premium (6 Months)",
+        "tier": "PREMIUM",
+        "amount_paise": 39900,
+        "price_display": "₹399",
+        "currency": "INR",
+        "duration_days": 180,
+        "billing_period": "6_MONTHS",
+        "payment_link_id": "hHD7XNK",
+        "payment_link_url": "https://rzp.io/rzp/hHD7XNK",
+        "is_trial": False,
+    },
+}
+
 
 class CashfreeAdapter:
     """Backup Cashfree PG REST & HMAC webhook adapter (credentials via env vars only)."""
@@ -724,8 +779,21 @@ class SubscriptionPaymentService:
                 return True, {"status": "ACTIVE", "tier": "PREMIUM", "duplicate_ignored": True}
 
             plan = plans.get(pay["plan_id"], {})
-            duration = 365 * 86400 if plan.get("billing_period") == "YEARLY" else 30 * 86400
-            expires_at = now + duration
+            catalog_entry = RAZORPAY_PAYMENT_LINK_CATALOG.get(pay["plan_id"], {})
+            if catalog_entry.get("duration_days"):
+                duration = int(catalog_entry["duration_days"]) * 86400
+            elif plan.get("billing_period") == "YEARLY":
+                duration = 365 * 86400
+            else:
+                duration = 30 * 86400
+
+            existing_sub = conn.execute("SELECT tier, status, expires_at FROM subscriptions WHERE user_id = ?", (pay["user_id"],)).fetchone()
+            base_ts = now
+            if existing_sub and existing_sub["tier"] == "PREMIUM" and existing_sub["status"] in ("ACTIVE", "CANCELLED"):
+                existing_exp = float(existing_sub["expires_at"] or 0.0)
+                if existing_exp > now:
+                    base_ts = existing_exp
+            expires_at = base_ts + duration
 
             conn.execute(
                 "UPDATE payments SET payment_id = ?, status = 'PAID', updated_at = ? WHERE order_id = ?",
@@ -750,6 +818,244 @@ class SubscriptionPaymentService:
                 "receipt_id": pay["receipt_id"],
             }
 
+    @staticmethod
+    def get_payment_link_catalog() -> List[Dict[str, Any]]:
+        return [dict(v) for v in RAZORPAY_PAYMENT_LINK_CATALOG.values()]
+
+    def create_payment_link_intent(
+        self,
+        session_token: str,
+        plan_id: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Record a PENDING Razorpay Payment Link intent for an authenticated user (never grants Premium)."""
+        now = now_ts if now_ts is not None else time.time()
+        prof = self.accounts.get_profile(session_token, now_ts=now)
+        if not prof:
+            return False, {"error": "Authentication required before starting payment."}
+        plan = RAZORPAY_PAYMENT_LINK_CATALOG.get((plan_id or "").strip())
+        if not plan:
+            return False, {"error": "Unknown subscription plan selected."}
+
+        with self.db._lock, self.db._connect() as conn:
+            user = conn.execute("SELECT id, email FROM users WHERE email = ?", (prof["email"],)).fetchone()
+            if not user:
+                return False, {"error": "User account not found."}
+            if plan.get("is_trial"):
+                prior_trial = conn.execute(
+                    "SELECT id FROM payments WHERE user_id = ? AND plan_id = 'trial_7d' AND status IN ('PAID', 'REFUNDED', 'PARTIALLY_REFUNDED')",
+                    (user["id"],),
+                ).fetchone()
+                if prior_trial:
+                    return False, {"error": "The ₹1 7-day trial can only be used once per account."}
+
+            ref_id = f"BIPL-{user['id']}-{int(now)}-{secrets.token_hex(3).upper()}"
+            order_id = f"pl_intent_{secrets.token_hex(6)}"
+            conn.execute(
+                """
+                INSERT INTO payments(
+                    order_id, payment_id, user_id, email, plan_id, amount_paise, currency,
+                    method, status, receipt_id, payment_link_id, gateway, created_at, updated_at
+                )
+                VALUES (?, '', ?, ?, ?, ?, ?, 'payment_link', 'PENDING', ?, ?, 'razorpay', ?, ?)
+                """,
+                (
+                    order_id,
+                    user["id"],
+                    user["email"],
+                    plan["plan_id"],
+                    int(plan["amount_paise"]),
+                    plan["currency"],
+                    ref_id,
+                    plan["payment_link_id"],
+                    now,
+                    now,
+                ),
+            )
+            self._log_sub_event(
+                conn,
+                user["id"],
+                user["email"],
+                "PAYMENT_LINK_INTENT",
+                "PENDING",
+                f"plan={plan['plan_id']} link={plan['payment_link_id']} ref={ref_id}",
+                now,
+            )
+            conn.commit()
+        return True, {
+            "plan_id": plan["plan_id"],
+            "name": plan["name"],
+            "price_display": plan["price_display"],
+            "amount_paise": plan["amount_paise"],
+            "currency": plan["currency"],
+            "duration_days": plan["duration_days"],
+            "payment_link_id": plan["payment_link_id"],
+            "payment_link_url": plan["payment_link_url"],
+            "reference_id": ref_id,
+            "order_id": order_id,
+            "status": "PENDING",
+            "message": "Payment link ready. Premium activates automatically only after Razorpay webhook verification.",
+        }
+
+    def _resolve_payment_link_webhook(
+        self,
+        payload: Dict[str, Any],
+        event_type: str,
+        now: float,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        pl_entity = payload.get("payload", {}).get("payment_link", {}).get("entity", {}) or {}
+        pay_entity = payload.get("payload", {}).get("payment", {}).get("entity", {}) or {}
+
+        raw_link_id = str(
+            pl_entity.get("id")
+            or pay_entity.get("payment_link_id")
+            or (pay_entity.get("notes") or {}).get("payment_link_id")
+            or ""
+        ).strip()
+        short_url = str(pl_entity.get("short_url") or "").strip().rstrip("/")
+        short_slug = short_url.rsplit("/", 1)[-1] if short_url else ""
+        link_candidates = {x for x in (raw_link_id, short_slug) if x}
+
+        matched_plan = None
+        for plan in RAZORPAY_PAYMENT_LINK_CATALOG.values():
+            if plan["payment_link_id"] in link_candidates:
+                matched_plan = plan
+                break
+        if not matched_plan:
+            return False, {"error": "Unrecognized Razorpay payment-link ID."}
+
+        payment_id = str(pay_entity.get("id") or pl_entity.get("payment_id") or "").strip()
+        method = str(pay_entity.get("method") or "payment_link").strip().lower()
+        amt_raw = pay_entity.get("amount") if pay_entity.get("amount") is not None else pl_entity.get("amount_paid", pl_entity.get("amount"))
+        cur_raw = str(pay_entity.get("currency") or pl_entity.get("currency") or "INR").strip().upper()
+        if amt_raw is None or int(amt_raw) != int(matched_plan["amount_paise"]):
+            return False, {"error": "Payment amount mismatch."}
+        if cur_raw != matched_plan["currency"]:
+            return False, {"error": "Payment currency mismatch."}
+
+        notes = dict(pl_entity.get("notes") or {})
+        notes.update(dict(pay_entity.get("notes") or {}))
+        ref_id = str(pl_entity.get("reference_id") or notes.get("reference_id") or "").strip()
+        note_user_id = notes.get("user_id")
+        note_email = str(notes.get("email") or "").strip().lower()
+        cust_email = str((pl_entity.get("customer") or {}).get("email") or pay_entity.get("email") or "").strip().lower()
+
+        with self.db._lock, self.db._connect() as conn:
+            intent_row = None
+            if ref_id:
+                intent_row = conn.execute("SELECT * FROM payments WHERE receipt_id = ?", (ref_id,)).fetchone()
+            target_user = None
+            if intent_row:
+                target_user = conn.execute("SELECT id, email FROM users WHERE id = ?", (intent_row["user_id"],)).fetchone()
+                if note_user_id is not None and str(note_user_id).isdigit() and int(note_user_id) != int(intent_row["user_id"]):
+                    return False, {"error": "Wrong-user payment association rejected."}
+                if note_email and target_user and note_email != target_user["email"].lower():
+                    return False, {"error": "Wrong-user payment association rejected."}
+            elif note_user_id is not None and str(note_user_id).isdigit():
+                target_user = conn.execute("SELECT id, email FROM users WHERE id = ?", (int(note_user_id),)).fetchone()
+                if note_email and target_user and note_email != target_user["email"].lower():
+                    return False, {"error": "Wrong-user payment association rejected."}
+            elif note_email:
+                target_user = conn.execute("SELECT id, email FROM users WHERE email = ?", (note_email,)).fetchone()
+            elif cust_email:
+                target_user = conn.execute("SELECT id, email FROM users WHERE email = ?", (cust_email,)).fetchone()
+
+            if not target_user:
+                return False, {"error": "Unable to associate payment with a registered user."}
+
+            if event_type in ("payment_link.cancelled", "payment_link.expired"):
+                new_status = "CANCELLED" if event_type == "payment_link.cancelled" else "EXPIRED"
+                if intent_row:
+                    conn.execute(
+                        "UPDATE payments SET status = ?, method = ?, updated_at = ? WHERE id = ?",
+                        (new_status, method, now, intent_row["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO payments(
+                            order_id, payment_id, user_id, email, plan_id, amount_paise, currency,
+                            method, status, receipt_id, payment_link_id, gateway, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'razorpay', ?, ?)
+                        """,
+                        (
+                            f"pl_{secrets.token_hex(6)}",
+                            payment_id,
+                            target_user["id"],
+                            target_user["email"],
+                            matched_plan["plan_id"],
+                            int(amt_raw),
+                            cur_raw,
+                            method,
+                            new_status,
+                            ref_id,
+                            matched_plan["payment_link_id"],
+                            now,
+                            now,
+                        ),
+                    )
+                self._log_sub_event(conn, target_user["id"], target_user["email"], event_type.upper(), new_status, f"link={matched_plan['payment_link_id']}", now)
+                conn.commit()
+                return True, {"handled": event_type, "status": new_status, "tier": "FREE"}
+
+            if matched_plan.get("is_trial"):
+                prior_trial = conn.execute(
+                    "SELECT id FROM payments WHERE user_id = ? AND plan_id = 'trial_7d' AND status IN ('PAID', 'REFUNDED', 'PARTIALLY_REFUNDED')",
+                    (target_user["id"],),
+                ).fetchone()
+                if prior_trial:
+                    return False, {"error": "Trial abuse rejected: ₹1 7-day trial already used by this account."}
+
+            if payment_id:
+                existing_paid = conn.execute(
+                    "SELECT id FROM payments WHERE payment_id = ? AND status = 'PAID'",
+                    (payment_id,),
+                ).fetchone()
+                if existing_paid:
+                    return True, {"status": "ACTIVE", "tier": "PREMIUM", "duplicate_ignored": True}
+
+            if intent_row:
+                order_id = intent_row["order_id"]
+                conn.execute(
+                    "UPDATE payments SET payment_id = ?, method = ?, payment_link_id = ?, updated_at = ? WHERE id = ?",
+                    (payment_id, method, matched_plan["payment_link_id"], now, intent_row["id"]),
+                )
+            else:
+                order_id = f"pl_{secrets.token_hex(6)}"
+                conn.execute(
+                    """
+                    INSERT INTO payments(
+                        order_id, payment_id, user_id, email, plan_id, amount_paise, currency,
+                        method, status, receipt_id, payment_link_id, gateway, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, 'razorpay', ?, ?)
+                    """,
+                    (
+                        order_id,
+                        payment_id,
+                        target_user["id"],
+                        target_user["email"],
+                        matched_plan["plan_id"],
+                        int(amt_raw),
+                        cur_raw,
+                        method,
+                        ref_id or f"BIPL-{target_user['id']}-{int(now)}",
+                        matched_plan["payment_link_id"],
+                        now,
+                        now,
+                    ),
+                )
+            conn.commit()
+        return self._activate_paid_order(
+            order_id=order_id,
+            payment_id=payment_id,
+            expected_email=target_user["email"],
+            now=now,
+            expected_amount_paise=int(amt_raw),
+            expected_currency=cur_raw,
+        )
+
     def process_razorpay_webhook(
         self,
         raw_body: bytes,
@@ -766,9 +1072,16 @@ class SubscriptionPaymentService:
         if not resolved_event_id:
             return False, {"error": "Missing webhook event ID."}
         event_type = payload.get("event", "")
-        entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+        pl_entity = payload.get("payload", {}).get("payment_link", {}).get("entity", {}) or {}
+        entity = payload.get("payload", {}).get("payment", {}).get("entity", {}) or {}
         order_id = entity.get("order_id", "")
         payment_id = entity.get("id", "")
+        has_payment_link = bool(
+            event_type.startswith("payment_link.")
+            or pl_entity.get("id")
+            or entity.get("payment_link_id")
+            or (entity.get("notes") or {}).get("payment_link_id")
+        )
 
         with self.db._lock, self.db._connect() as conn:
             dup = conn.execute("SELECT event_id FROM webhook_events WHERE event_id = ?", (resolved_event_id,)).fetchone()
@@ -779,6 +1092,16 @@ class SubscriptionPaymentService:
                 (resolved_event_id, event_type, now),
             )
             conn.commit()
+
+        if has_payment_link and event_type in (
+            "payment_link.paid",
+            "payment_link.cancelled",
+            "payment_link.expired",
+            "payment.captured",
+        ):
+            return self._resolve_payment_link_webhook(payload, event_type, now)
+        if event_type == "payment_link.partially_paid":
+            return True, {"handled": event_type, "status": "PENDING", "tier": "FREE"}
 
         if event_type == "payment.captured" and order_id:
             ent_amt = entity.get("amount")
@@ -871,10 +1194,65 @@ class SubscriptionPaymentService:
             return False, []
         with self.db._lock, self.db._connect() as conn:
             rows = conn.execute(
-                "SELECT order_id, payment_id, plan_id, amount_paise, currency, method, status, receipt_id, created_at FROM payments WHERE email = ? ORDER BY id DESC",
+                """
+                SELECT order_id, payment_id, payment_link_id, gateway, plan_id, amount_paise, currency,
+                       method, status, receipt_id, failure_reason, refunded_amount_paise, created_at, updated_at
+                FROM payments WHERE email = ? ORDER BY id DESC
+                """,
                 (prof["email"],),
             ).fetchall()
             return True, [dict(r) for r in rows]
+
+    def get_admin_payment_analytics(self, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """Protected admin-only revenue, subscription, method, and plan breakdown."""
+        now = now_ts if now_ts is not None else time.time()
+        with self.db._lock, self.db._connect() as conn:
+            total_users = int(conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"])
+            pay_rows = [dict(r) for r in conn.execute("SELECT * FROM payments ORDER BY id DESC").fetchall()]
+            sub_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT u.email, sub.plan_id, sub.tier, sub.status, sub.activated_at, sub.expires_at
+                    FROM subscriptions sub JOIN users u ON u.id = sub.user_id
+                    ORDER BY sub.activated_at DESC
+                    """
+                ).fetchall()
+            ]
+        paid = [p for p in pay_rows if p["status"] == "PAID"]
+        pending = [p for p in pay_rows if p["status"] == "PENDING"]
+        failed = [p for p in pay_rows if p["status"] in ("FAILED", "CANCELLED", "EXPIRED")]
+        refunded = [p for p in pay_rows if p["status"] in ("REFUNDED", "PARTIALLY_REFUNDED")]
+        total_revenue_paise = sum(int(p.get("amount_paise") or 0) for p in paid)
+
+        plan_rev: Dict[str, int] = {}
+        method_counts: Dict[str, int] = {}
+        for p in paid:
+            pid = str(p.get("plan_id") or "unknown")
+            plan_rev[pid] = plan_rev.get(pid, 0) + int(p.get("amount_paise") or 0)
+            m = str(p.get("method") or "unknown").upper()
+            method_counts[m] = method_counts.get(m, 0) + 1
+
+        active_premium = sum(
+            1 for s in sub_rows if s["tier"] == "PREMIUM" and s["status"] in ("ACTIVE", "CANCELLED") and float(s["expires_at"] or 0) > now
+        )
+        expired_subs = sum(1 for s in sub_rows if s["status"] == "EXPIRED" or (s["tier"] == "PREMIUM" and 0 < float(s["expires_at"] or 0) <= now))
+
+        return {
+            "total_registered_users": total_users,
+            "total_successful_payments": len(paid),
+            "pending_payments": len(pending),
+            "failed_payments": len(failed),
+            "refunded_payments": len(refunded),
+            "total_verified_revenue_paise": total_revenue_paise,
+            "total_verified_revenue_inr": round(total_revenue_paise / 100.0, 2),
+            "active_premium_subscriptions": active_premium,
+            "expired_subscriptions": expired_subs,
+            "plan_wise_revenue_paise": plan_rev,
+            "payment_method_breakdown": method_counts,
+            "transactions": pay_rows,
+            "subscriptions": sub_rows,
+        }
 
     # --- Admin APIs (Phase 8) ---
 

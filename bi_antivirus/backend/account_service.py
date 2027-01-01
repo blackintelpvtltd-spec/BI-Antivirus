@@ -246,7 +246,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 6
 
     def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
@@ -438,6 +438,48 @@ class AccountDatabase:
                         correlation_id TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL
                     );
+                    """
+                )
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (5,))
+            if current < 6:
+                # Non-destructive v5 -> v6 migration: payment link metadata + Help & Support ticket system
+                pay_cols = {r["name"] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}
+                if "payment_link_id" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN payment_link_id TEXT NOT NULL DEFAULT ''")
+                if "gateway" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN gateway TEXT NOT NULL DEFAULT 'razorpay'")
+                if "failure_reason" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN failure_reason TEXT NOT NULL DEFAULT ''")
+                if "refunded_amount_paise" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN refunded_amount_paise INTEGER NOT NULL DEFAULT 0")
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS support_tickets (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ticket_code TEXT UNIQUE NOT NULL,
+                        user_id INTEGER NOT NULL,
+                        email TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        payment_ref TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'OPEN',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS support_ticket_replies (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ticket_id INTEGER NOT NULL,
+                        sender_role TEXT NOT NULL,
+                        sender_email TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_payments_user_id ON payments(user_id);
+                    CREATE INDEX IF NOT EXISTS idx_payments_link_id ON payments(payment_link_id);
+                    CREATE INDEX IF NOT EXISTS idx_support_tickets_user_id ON support_tickets(user_id);
+                    CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status);
+                    CREATE INDEX IF NOT EXISTS idx_support_replies_ticket_id ON support_ticket_replies(ticket_id);
                     """
                 )
                 conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
@@ -1468,3 +1510,207 @@ class AccountService:
             if not allowed:
                 payload["reason"] = "This feature requires BI Antivirus Premium."
         return True, payload
+
+    # --- Help & Support Ticket System ---
+
+    SUPPORT_TICKET_STATUSES = ("OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED")
+
+    @staticmethod
+    def get_support_info() -> Dict[str, Any]:
+        configured_contact = os.environ.get("BI_SUPPORT_CONTACT", "").strip()
+        faqs = [
+            {
+                "id": "account_login",
+                "category": "Account & Login",
+                "question": "How do I sign in or switch from Guest Mode?",
+                "answer": "Open Account from the dashboard header or choose Login / Register. Enter your email to receive a 6-digit OTP or sign in with your password. Guest Mode is read-only and never creates an account.",
+            },
+            {
+                "id": "password_recovery",
+                "category": "Password Recovery",
+                "question": "I forgot my password. How do I reset it?",
+                "answer": "On the Login screen, tap 'Forgot Password?', enter your registered email address, request a 6-digit OTP, and set a new password (8+ characters).",
+            },
+            {
+                "id": "premium_plans",
+                "category": "Premium & Subscriptions",
+                "question": "What stays free and what does Premium unlock?",
+                "answer": "Core App Scan, File/APK Scan, Folder Scan, Quarantine Vault, Privacy Audit, Wi-Fi Security, and Device Posture are always unlimited and free. Premium unlocks Web & Link Shield, QR Threat Scanner, OEM Shield, Rocket Boost, and Performance Center.",
+            },
+            {
+                "id": "payment_pending",
+                "category": "Payment & Activation",
+                "question": "My payment is pending or succeeded, but Premium is not active yet.",
+                "answer": "Premium activates automatically only after Razorpay confirms the payment via our server webhook. Tap 'Refresh Status' on the Subscription screen. If it remains pending after 5 minutes, submit a Support Ticket below with your Razorpay Payment ID or reference.",
+            },
+        ]
+        return {
+            "support_contact": configured_contact if configured_contact else None,
+            "ticket_channel_available": True,
+            "faqs": faqs,
+        }
+
+    def create_support_ticket(
+        self,
+        session_token: str,
+        category: str,
+        subject: str,
+        description: str,
+        payment_ref: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        prof = self.get_profile(session_token, now_ts=now)
+        if not prof:
+            return False, {"error": "Authentication required to submit a support ticket."}
+        clean_cat = (category or "GENERAL").strip()[:60] or "GENERAL"
+        clean_subj = (subject or "").strip()
+        clean_desc = (description or "").strip()
+        clean_ref = (payment_ref or "").strip()[:120]
+        if len(clean_subj) < 3:
+            return False, {"error": "Please enter a clear ticket subject (at least 3 characters)."}
+        if len(clean_desc) < 10:
+            return False, {"error": "Please describe your issue in at least 10 characters."}
+
+        ticket_code = f"TKT-{time.strftime('%Y%m%d', time.gmtime(now))}-{secrets.token_hex(3).upper()}"
+        with self.db._lock, self.db._connect() as conn:
+            urow = conn.execute("SELECT id FROM users WHERE email = ?", (prof["email"],)).fetchone()
+            if not urow:
+                return False, {"error": "User account not found."}
+            uid = int(urow["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO support_tickets(
+                    ticket_code, user_id, email, category, subject, description, payment_ref, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+                """,
+                (ticket_code, uid, prof["email"], clean_cat, clean_subj[:140], clean_desc[:2000], clean_ref, now, now),
+            )
+            self._audit(conn, prof["email"], "SUPPORT_TICKET_CREATED", f"ticket={ticket_code} category={clean_cat}", now)
+            conn.commit()
+            ticket_id = cur.lastrowid
+        return True, {
+            "id": ticket_id,
+            "ticket_code": ticket_code,
+            "category": clean_cat,
+            "subject": clean_subj[:140],
+            "description": clean_desc[:2000],
+            "payment_ref": clean_ref,
+            "status": "OPEN",
+            "created_at": now,
+            "updated_at": now,
+            "replies": [],
+        }
+
+    def list_user_support_tickets(self, session_token: str, now_ts: Optional[float] = None) -> Tuple[bool, List[Dict[str, Any]]]:
+        now = now_ts if now_ts is not None else time.time()
+        prof = self.get_profile(session_token, now_ts=now)
+        if not prof:
+            return False, []
+        with self.db._lock, self.db._connect() as conn:
+            urow = conn.execute("SELECT id FROM users WHERE email = ?", (prof["email"],)).fetchone()
+            if not urow:
+                return False, []
+            uid = int(urow["id"])
+            rows = conn.execute(
+                "SELECT * FROM support_tickets WHERE user_id = ? ORDER BY id DESC",
+                (uid,),
+            ).fetchall()
+            tickets: List[Dict[str, Any]] = []
+            for r in rows:
+                t = dict(r)
+                replies = conn.execute(
+                    "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
+                    (t["id"],),
+                ).fetchall()
+                t["replies"] = [dict(rep) for rep in replies]
+                tickets.append(t)
+            return True, tickets
+
+    def get_user_support_ticket(
+        self,
+        session_token: str,
+        ticket_code: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        prof = self.get_profile(session_token, now_ts=now)
+        if not prof:
+            return False, {"error": "Authentication required."}
+        with self.db._lock, self.db._connect() as conn:
+            urow = conn.execute("SELECT id FROM users WHERE email = ?", (prof["email"],)).fetchone()
+            if not urow:
+                return False, {"error": "User account not found."}
+            uid = int(urow["id"])
+            row = conn.execute(
+                "SELECT * FROM support_tickets WHERE ticket_code = ? AND user_id = ?",
+                (ticket_code.strip().upper(), uid),
+            ).fetchone()
+            if not row:
+                return False, {"error": "Support ticket not found."}
+            t = dict(row)
+            replies = conn.execute(
+                "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
+                (t["id"],),
+            ).fetchall()
+            t["replies"] = [dict(rep) for rep in replies]
+            return True, t
+
+    def admin_list_support_tickets(self, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self.db._lock, self.db._connect() as conn:
+            if status_filter:
+                rows = conn.execute(
+                    "SELECT * FROM support_tickets WHERE status = ? ORDER BY id DESC",
+                    (status_filter.strip().upper(),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM support_tickets ORDER BY id DESC").fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                t = dict(r)
+                replies = conn.execute(
+                    "SELECT id, sender_role, sender_email, message, created_at FROM support_ticket_replies WHERE ticket_id = ? ORDER BY id ASC",
+                    (t["id"],),
+                ).fetchall()
+                t["replies"] = [dict(rep) for rep in replies]
+                out.append(t)
+            return out
+
+    def admin_reply_support_ticket(
+        self,
+        ticket_code: str,
+        message: str,
+        new_status: str,
+        admin_username: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            return False, {"error": "Reply message cannot be empty."}
+        clean_status = (new_status or "IN_PROGRESS").strip().upper()
+        if clean_status not in self.SUPPORT_TICKET_STATUSES:
+            return False, {"error": f"Invalid status. Must be one of {self.SUPPORT_TICKET_STATUSES}."}
+
+        with self.db._lock, self.db._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM support_tickets WHERE ticket_code = ?",
+                (ticket_code.strip().upper(),),
+            ).fetchone()
+            if not row:
+                return False, {"error": "Support ticket not found."}
+            conn.execute(
+                """
+                INSERT INTO support_ticket_replies(ticket_id, sender_role, sender_email, message, created_at)
+                VALUES (?, 'ADMIN', ?, ?, ?)
+                """,
+                (row["id"], admin_username, clean_msg[:2000], now),
+            )
+            conn.execute(
+                "UPDATE support_tickets SET status = ?, updated_at = ? WHERE id = ?",
+                (clean_status, now, row["id"]),
+            )
+            self._audit(conn, row["email"], "ADMIN_SUPPORT_REPLY", f"ticket={row['ticket_code']} status={clean_status} by={admin_username}", now)
+            conn.commit()
+            return True, {"ticket_code": row["ticket_code"], "status": clean_status, "replied_at": now}

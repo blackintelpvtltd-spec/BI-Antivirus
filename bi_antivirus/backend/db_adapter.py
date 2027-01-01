@@ -69,6 +69,8 @@ MIGRATION_MANIFEST: Tuple[TableMigrationSpec, ...] = (
     TableMigrationSpec("daily_feature_usage", ("user_id", "usage_date_utc"), fk_user_col="user_id"),
     TableMigrationSpec("email_delivery_logs", ("id",), has_serial_id=True),
     TableMigrationSpec("central_security_logs", ("id",), has_serial_id=True),
+    TableMigrationSpec("support_tickets", ("id",), has_serial_id=True, fk_user_col="user_id"),
+    TableMigrationSpec("support_ticket_replies", ("id",), has_serial_id=True),
 )
 
 
@@ -107,7 +109,11 @@ def translate_sql_for_postgres(sql: str) -> Tuple[str, bool]:
     needs_returning = False
     upper_s = s.upper()
     if (
-        re.match(r"^\s*INSERT\s+INTO\s+(users|email_otps|email_delivery_logs|central_security_logs)\b", s, re.IGNORECASE)
+        re.match(
+            r"^\s*INSERT\s+INTO\s+(users|email_otps|email_delivery_logs|central_security_logs|payments|support_tickets|support_ticket_replies)\b",
+            s,
+            re.IGNORECASE,
+        )
         and "RETURNING" not in upper_s
         and "ON CONFLICT" not in upper_s
     ):

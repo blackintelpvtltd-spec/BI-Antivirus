@@ -76,7 +76,8 @@ fun DashboardScreen(
     smartProgressPercent: Int = 0,
     recentScans: List<ScanResult> = emptyList(),
     devicePosture: DevicePosture? = null,
-    realTimeShieldEnabled: Boolean = true
+    realTimeShieldEnabled: Boolean = true,
+    onSupportClick: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     var showBreakdownDialog by remember { mutableStateOf(false) }
@@ -751,7 +752,7 @@ fun DashboardScreen(
                 )
                 ToolTile(
                     title = "Subscription Plans",
-                    subtitle = "₹99/mo • ₹1 7-day trial",
+                    subtitle = "₹1 Trial • ₹99/mo",
                     icon = Icons.Default.Star,
                     badgeText = "PLANS",
                     badgeColor = GoldAccent,
@@ -759,6 +760,33 @@ fun DashboardScreen(
                     onClick = onLicenseClick,
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Help & Support Shortcut Card
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlass(shape = RoundedCornerShape(14.dp), accentBorder = GoldAccent.copy(alpha = 0.35f))
+                    .clickable { onSupportClick() }
+                    .padding(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.HelpOutline, contentDescription = null, tint = GoldAccent, modifier = Modifier.size(22.dp))
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Help & Support", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text("FAQs, payment assistance & support tickets", color = TextSecondary, fontSize = 11.sp)
+                        }
+                    }
+                    Text("Open →", color = GoldAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
 
             Spacer(modifier = Modifier.height(22.dp))

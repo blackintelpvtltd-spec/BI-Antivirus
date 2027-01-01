@@ -1,0 +1,284 @@
+import hashlib
+import hmac
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from bi_antivirus.backend.account_service import AccountDatabase, AccountService, MockEmailAdapter
+from bi_antivirus.backend.db_adapter import MIGRATION_MANIFEST, translate_sql_for_postgres
+from bi_antivirus.backend.subscription_payment_service import (
+    RAZORPAY_PAYMENT_LINK_CATALOG,
+    RazorpayAdapter,
+    SubscriptionPaymentService,
+)
+from bi_antivirus.backend.update_server import CentralUpdateBackend, CentralUpdateHTTPSServer
+
+
+def _sign_webhook(body: bytes, secret: str) -> str:
+    return hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+class ProductionUpgradeBackendTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp_path = Path(self.tmp.name)
+        self.db = AccountDatabase(self.tmp_path / "accounts.db")
+        self.email = MockEmailAdapter()
+        self.accounts = AccountService(self.db, email_adapter=self.email, production_mode=False)
+        self.webhook_secret = "whsec_test_secret_12345"
+        self.rzp = RazorpayAdapter(key_id="rzp_test_1", key_secret="rzp_sec_1", webhook_secret=self.webhook_secret)
+        self.subs = SubscriptionPaymentService(self.accounts, razorpay=self.rzp)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _register_and_login(self, email: str, password: str = "StrongPass#123", now: float = 1_700_000_000.0) -> str:
+        ok, res = self.accounts.register(email, password, "User", now_ts=now)
+        self.assertTrue(ok, res)
+        otp = self.email.sent_messages[-1]["otp_code"]
+        ok_v, res_v = self.accounts.verify_otp(email, otp, purpose="verify_email", now_ts=now + 5)
+        self.assertTrue(ok_v, res_v)
+        ok_l, res_l = self.accounts.login(email, password, now_ts=now + 10)
+        self.assertTrue(ok_l, res_l)
+        return res_l["session_token"]
+
+    def test_schema_v6_and_manifest_tables(self):
+        names = {s.name for s in MIGRATION_MANIFEST}
+        self.assertIn("support_tickets", names)
+        self.assertIn("support_ticket_replies", names)
+        pg_sql, needs_ret = translate_sql_for_postgres("INSERT INTO support_tickets(ticket_code) VALUES (?)")
+        self.assertTrue(needs_ret)
+        self.assertIn("RETURNING id", pg_sql)
+
+    def test_auth_otp_cooldown_expiry_and_forgot_password(self):
+        now = 1_700_000_000.0
+        ok, _ = self.accounts.register("alice@example.com", "OldPass#123", "Alice", now_ts=now)
+        self.assertTrue(ok)
+        otp = self.email.sent_messages[-1]["otp_code"]
+
+        # Cooldown enforced
+        ok_cd, res_cd = self.accounts.send_otp("alice@example.com", purpose="verify_email", now_ts=now + 10)
+        self.assertFalse(ok_cd)
+        self.assertIn("wait", res_cd["error"].lower())
+
+        # Invalid OTP
+        ok_bad, _ = self.accounts.verify_otp("alice@example.com", "000000", purpose="verify_email", now_ts=now + 15)
+        self.assertFalse(ok_bad)
+
+        # Expired OTP
+        ok_exp, res_exp = self.accounts.verify_otp("alice@example.com", otp, purpose="verify_email", now_ts=now + 350)
+        self.assertFalse(ok_exp)
+        self.assertIn("expired", res_exp["error"].lower())
+
+        # Fresh OTP + Verify + Forgot Password
+        ok_new, _ = self.accounts.send_otp("alice@example.com", purpose="verify_email", now_ts=now + 400)
+        self.assertTrue(ok_new)
+        otp2 = self.email.sent_messages[-1]["otp_code"]
+        self.assertTrue(self.accounts.verify_otp("alice@example.com", otp2, purpose="verify_email", now_ts=now + 405)[0])
+
+        ok_fp, _ = self.accounts.request_password_reset("alice@example.com", now_ts=now + 500)
+        self.assertTrue(ok_fp)
+        reset_otp = self.email.sent_messages[-1]["otp_code"]
+        ok_conf, _ = self.accounts.confirm_password_reset("alice@example.com", reset_otp, "NewPass#456", now_ts=now + 510)
+        self.assertTrue(ok_conf)
+
+        self.assertFalse(self.accounts.login("alice@example.com", "OldPass#123", now_ts=now + 520)[0])
+        self.assertTrue(self.accounts.login("alice@example.com", "NewPass#456", now_ts=now + 525)[0])
+
+    def test_payment_link_webhook_lifecycle_security_and_trial_abuse(self):
+        now = 1_700_000_000.0
+        tok = self._register_and_login("buyer@example.com", now=now)
+        other_tok = self._register_and_login("other@example.com", now=now + 1)
+
+        # Pending intent never grants Premium
+        ok_i, intent = self.subs.create_payment_link_intent(tok, "trial_7d", now_ts=now + 20)
+        self.assertTrue(ok_i, intent)
+        self.assertEqual(intent["payment_link_url"], "https://rzp.io/rzp/aAOKXgPb")
+        self.assertEqual(intent["status"], "PENDING")
+        self.assertEqual(self.accounts.get_user_entitlements(tok, "web_shield", now_ts=now + 25)[1]["allowed"], False)
+
+        # Invalid signature rejected
+        bad_body = json.dumps({"id": "evt_bad", "event": "payment_link.paid", "payload": {}}).encode("utf-8")
+        ok_sig, _ = self.subs.process_razorpay_webhook(bad_body, "invalid_sig", now_ts=now + 30)
+        self.assertFalse(ok_sig)
+
+        # Wrong amount rejected
+        wrong_amt_payload = {
+            "id": "evt_wrong_amt",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": "aAOKXgPb", "reference_id": intent["reference_id"]}},
+                "payment": {"entity": {"id": "pay_wrong1", "amount": 50, "currency": "INR", "method": "upi"}},
+            },
+        }
+        wb1 = json.dumps(wrong_amt_payload).encode("utf-8")
+        ok_wa, res_wa = self.subs.process_razorpay_webhook(wb1, _sign_webhook(wb1, self.webhook_secret), now_ts=now + 35)
+        self.assertFalse(ok_wa)
+        self.assertIn("amount", res_wa["error"].lower())
+
+        # Wrong payment-link ID rejected
+        wrong_link_payload = {
+            "id": "evt_wrong_link",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": "UNKNOWN_LINK", "reference_id": intent["reference_id"]}},
+                "payment": {"entity": {"id": "pay_wrong2", "amount": 100, "currency": "INR", "method": "upi"}},
+            },
+        }
+        wb2 = json.dumps(wrong_link_payload).encode("utf-8")
+        ok_wl, res_wl = self.subs.process_razorpay_webhook(wb2, _sign_webhook(wb2, self.webhook_secret), now_ts=now + 40)
+        self.assertFalse(ok_wl)
+
+        # Wrong-user association rejected
+        wrong_user_payload = {
+            "id": "evt_wrong_user",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {
+                    "entity": {
+                        "id": "aAOKXgPb",
+                        "reference_id": intent["reference_id"],
+                        "notes": {"email": "other@example.com"},
+                    }
+                },
+                "payment": {"entity": {"id": "pay_wrong3", "amount": 100, "currency": "INR", "method": "upi"}},
+            },
+        }
+        wb3 = json.dumps(wrong_user_payload).encode("utf-8")
+        ok_wu, res_wu = self.subs.process_razorpay_webhook(wb3, _sign_webhook(wb3, self.webhook_secret), now_ts=now + 45)
+        self.assertFalse(ok_wu)
+        self.assertIn("wrong-user", res_wu["error"].lower())
+
+        # Valid trial_7d webhook activates 7-day Premium
+        valid_trial = {
+            "id": "evt_trial_ok",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": "aAOKXgPb", "reference_id": intent["reference_id"]}},
+                "payment": {"entity": {"id": "pay_trial_1", "amount": 100, "currency": "INR", "method": "upi"}},
+            },
+        }
+        wb_ok = json.dumps(valid_trial).encode("utf-8")
+        ok_act, res_act = self.subs.process_razorpay_webhook(wb_ok, _sign_webhook(wb_ok, self.webhook_secret), now_ts=now + 50)
+        self.assertTrue(ok_act, res_act)
+        self.assertEqual(res_act["tier"], "PREMIUM")
+        self.assertTrue(self.accounts.get_user_entitlements(tok, "web_shield", now_ts=now + 55)[1]["allowed"])
+
+        # Duplicate webhook ignored idempotently
+        ok_dup, res_dup = self.subs.process_razorpay_webhook(wb_ok, _sign_webhook(wb_ok, self.webhook_secret), now_ts=now + 60)
+        self.assertTrue(ok_dup)
+        self.assertTrue(res_dup.get("duplicate_webhook"))
+
+        # Trial abuse blocked on second attempt
+        ok_abuse, res_abuse = self.subs.create_payment_link_intent(tok, "trial_7d", now_ts=now + 70)
+        self.assertFalse(ok_abuse)
+        self.assertIn("once", res_abuse["error"].lower())
+
+        # Renewal extends existing active subscription
+        ok_m, m_intent = self.subs.create_payment_link_intent(tok, "premium_monthly", now_ts=now + 80)
+        self.assertTrue(ok_m)
+        renew_payload = {
+            "id": "evt_renew_ok",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": "YLdek4E", "reference_id": m_intent["reference_id"]}},
+                "payment": {"entity": {"id": "pay_month_1", "amount": 9900, "currency": "INR", "method": "card"}},
+            },
+        }
+        wb_ren = json.dumps(renew_payload).encode("utf-8")
+        ok_r, res_r = self.subs.process_razorpay_webhook(wb_ren, _sign_webhook(wb_ren, self.webhook_secret), now_ts=now + 90)
+        self.assertTrue(ok_r, res_r)
+        self.assertGreater(res_r["expires_at"], now + 50 + 36 * 86400)
+
+        # Cancelled link for other user does not grant Premium
+        ok_c_int, c_intent = self.subs.create_payment_link_intent(other_tok, "premium_3_months", now_ts=now + 100)
+        self.assertTrue(ok_c_int)
+        cancel_payload = {
+            "id": "evt_cancel_1",
+            "event": "payment_link.cancelled",
+            "payload": {
+                "payment_link": {"entity": {"id": "M3uHlvi", "reference_id": c_intent["reference_id"]}},
+                "payment": {"entity": {"amount": 24900, "currency": "INR", "method": "upi"}},
+            },
+        }
+        wb_can = json.dumps(cancel_payload).encode("utf-8")
+        ok_can, _ = self.subs.process_razorpay_webhook(wb_can, _sign_webhook(wb_can, self.webhook_secret), now_ts=now + 110)
+        self.assertTrue(ok_can)
+        self.assertFalse(self.accounts.get_user_entitlements(other_tok, "web_shield", now_ts=now + 115)[1]["allowed"])
+
+        # Refund downgrades buyer back to FREE
+        refund_payload = {
+            "id": "evt_refund_1",
+            "event": "refund.processed",
+            "payload": {"payment": {"entity": {"id": "pay_month_1", "amount": 9900, "amount_refunded": 9900}}},
+        }
+        wb_ref = json.dumps(refund_payload).encode("utf-8")
+        ok_ref, res_ref = self.subs.process_razorpay_webhook(wb_ref, _sign_webhook(wb_ref, self.webhook_secret), now_ts=now + 120)
+        self.assertTrue(ok_ref, res_ref)
+        self.assertFalse(self.accounts.get_user_entitlements(tok, "web_shield", now_ts=now + 125)[1]["allowed"])
+
+        # Admin analytics aggregates cleanly
+        analytics = self.subs.get_admin_payment_analytics(now_ts=now + 130)
+        self.assertEqual(analytics["total_registered_users"], 2)
+        self.assertEqual(analytics["total_successful_payments"], 1)
+        self.assertEqual(analytics["refunded_payments"], 1)
+
+    def test_support_tickets_isolation_and_admin_auth(self):
+        now = 1_700_000_000.0
+        tok_a = self._register_and_login("usera@example.com", now=now)
+        tok_b = self._register_and_login("userb@example.com", now=now + 1)
+
+        ok_c, tkt = self.accounts.create_support_ticket(
+            tok_a, "PAYMENT", "Payment pending", "Paid ₹99 via UPI and waiting for activation.", "pay_123", now_ts=now + 10
+        )
+        self.assertTrue(ok_c, tkt)
+        self.assertTrue(tkt["ticket_code"].startswith("TKT-"))
+        self.assertEqual(tkt["status"], "OPEN")
+
+        # User B cannot see User A's ticket
+        ok_b, list_b = self.accounts.list_user_support_tickets(tok_b, now_ts=now + 20)
+        self.assertTrue(ok_b)
+        self.assertEqual(len(list_b), 0)
+        self.assertFalse(self.accounts.get_user_support_ticket(tok_b, tkt["ticket_code"], now_ts=now + 25)[0])
+
+        # Admin reply updates status and attaches reply
+        ok_rep, _ = self.accounts.admin_reply_support_ticket(
+            tkt["ticket_code"], "Verified your transaction; Premium is now active.", "RESOLVED", "sec_admin", now_ts=now + 30
+        )
+        self.assertTrue(ok_rep)
+        _, fetched = self.accounts.get_user_support_ticket(tok_a, tkt["ticket_code"], now_ts=now + 35)
+        self.assertEqual(fetched["status"], "RESOLVED")
+        self.assertEqual(len(fetched["replies"]), 1)
+
+    def test_http_auth_enforcement_for_guest_and_admin_endpoints(self):
+        backend = CentralUpdateBackend(backend_dir=self.tmp_path / "srv")
+        srv = CentralUpdateHTTPSServer(backend=backend, host="127.0.0.1", port=0, use_tls=False)
+        port = srv.start()
+        try:
+            import urllib.error
+            import urllib.request
+
+            # Public payment links & support info work
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/payments/links", timeout=5) as r:
+                links_data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(links_data["links"]), 4)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/support/info", timeout=5) as r:
+                sup_data = json.loads(r.read().decode("utf-8"))
+                self.assertGreaterEqual(len(sup_data["faqs"]), 4)
+
+            # Unauthenticated / Guest rejected on protected endpoints
+            for protected_url in (
+                f"http://127.0.0.1:{port}/api/v1/support/tickets",
+                f"http://127.0.0.1:{port}/api/v1/admin/payments/analytics",
+                f"http://127.0.0.1:{port}/api/v1/admin/support/tickets",
+            ):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(protected_url, timeout=5)
+                self.assertIn(ctx.exception.code, (401, 403))
+        finally:
+            srv.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

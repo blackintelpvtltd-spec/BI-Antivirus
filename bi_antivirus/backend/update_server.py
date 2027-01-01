@@ -797,6 +797,13 @@ class CentralUpdateHTTPSServer:
                         self._send_json(200 if ok else 401, {"payments": res} if ok else {"error": "Authentication required."})
                     elif path == "/api/v1/payments/gateways":
                         self._send_json(200, backend_ref.subscriptions.get_payment_gateway_capabilities())
+                    elif path == "/api/v1/payments/links":
+                        self._send_json(200, {"links": backend_ref.subscriptions.get_payment_link_catalog()})
+                    elif path == "/api/v1/support/info":
+                        self._send_json(200, backend_ref.accounts.get_support_info())
+                    elif path == "/api/v1/support/tickets":
+                        ok, tickets = backend_ref.accounts.list_user_support_tickets(self._bearer_token())
+                        self._send_json(200 if ok else 401, {"tickets": tickets} if ok else {"error": "Authentication required."})
                     elif path == "/api/v1/payments/invoice":
                         qs = urlparse(self.path).query
                         oid = ""
@@ -819,7 +826,15 @@ class CentralUpdateHTTPSServer:
                         self._send_json(200 if ok else 401, res)
                     elif path == "/api/v1/admin/overview":
                         backend_ref._require_admin(self._bearer_token())
-                        self._send_json(200, backend_ref.accounts.get_admin_overview())
+                        overview = backend_ref.accounts.get_admin_overview()
+                        overview["payment_analytics"] = backend_ref.subscriptions.get_admin_payment_analytics()
+                        self._send_json(200, overview)
+                    elif path == "/api/v1/admin/payments/analytics":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, backend_ref.subscriptions.get_admin_payment_analytics())
+                    elif path == "/api/v1/admin/support/tickets":
+                        backend_ref._require_admin(self._bearer_token())
+                        self._send_json(200, {"tickets": backend_ref.accounts.admin_list_support_tickets()})
                     elif path == "/api/v1/admin/logs":
                         backend_ref._require_admin(self._bearer_token())
                         from urllib.parse import parse_qs
@@ -1025,6 +1040,32 @@ class CentralUpdateHTTPSServer:
                             session_token=self._bearer_token(),
                             order_id=data.get("order_id", ""),
                             payment_id=data.get("payment_id", ""),
+                        )
+                        self._send_json(200 if ok else 400, res)
+                    elif path == "/api/v1/payments/link/intent":
+                        ok, res = backend_ref.subscriptions.create_payment_link_intent(
+                            session_token=self._bearer_token(),
+                            plan_id=data.get("plan_id", ""),
+                        )
+                        code = 200 if ok else (401 if "authentication" in res.get("error", "").lower() else 400)
+                        self._send_json(code, res)
+                    elif path == "/api/v1/support/tickets":
+                        ok, res = backend_ref.accounts.create_support_ticket(
+                            session_token=self._bearer_token(),
+                            category=data.get("category", "GENERAL"),
+                            subject=data.get("subject", ""),
+                            description=data.get("description", ""),
+                            payment_ref=data.get("payment_ref", ""),
+                        )
+                        code = 200 if ok else (401 if "authentication" in res.get("error", "").lower() else 400)
+                        self._send_json(code, res)
+                    elif path == "/api/v1/admin/support/reply":
+                        sess = backend_ref._require_admin(self._bearer_token(), roles=["SUPER_ADMIN", "SEC_OPS"])
+                        ok, res = backend_ref.accounts.admin_reply_support_ticket(
+                            ticket_code=data.get("ticket_code", ""),
+                            message=data.get("message", ""),
+                            new_status=data.get("status", "IN_PROGRESS"),
+                            admin_username=sess.get("username", "admin"),
                         )
                         self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/admin/plans/configure":

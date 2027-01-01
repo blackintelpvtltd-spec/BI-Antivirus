@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,6 +59,11 @@ fun SplashScreen(
 
     LaunchedEffect(useMotion) {
         if (useMotion) revealed = true
+        kotlinx.coroutines.delay(if (useMotion) 950L else 220L)
+        if (!navigated) {
+            navigated = true
+            onContinue()
+        }
     }
 
     val logoScale by animateFloatAsState(
@@ -91,16 +97,7 @@ fun SplashScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(BgDarkest)
-            .semantics { contentDescription = "BI Antivirus Black Intel Security Splash. Tap anywhere to continue." }
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                if (!navigated) {
-                    navigated = true
-                    onContinue()
-                }
-            },
+            .semantics { contentDescription = "BI Antivirus Black Intel Security Splash." },
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -165,15 +162,15 @@ fun SplashScreen(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(44.dp))
+            Spacer(modifier = Modifier.height(36.dp))
 
-            Text(
-                text = "Tap anywhere to continue",
-                color = GoldAccent.copy(alpha = glowAlpha),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 0.8.sp,
-                textAlign = TextAlign.Center
+            LinearProgressIndicator(
+                color = GoldAccent,
+                trackColor = BgCard,
+                modifier = Modifier
+                    .width(140.dp)
+                    .height(3.dp)
+                    .clip(CircleShape)
             )
         }
     }
