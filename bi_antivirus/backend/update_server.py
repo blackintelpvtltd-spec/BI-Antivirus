@@ -799,6 +799,15 @@ class CentralUpdateHTTPSServer:
                         self._send_json(200, backend_ref.subscriptions.get_payment_gateway_capabilities())
                     elif path == "/api/v1/payments/links":
                         self._send_json(200, {"links": backend_ref.subscriptions.get_payment_link_catalog()})
+                    elif path == "/api/v1/payments/status":
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        ok, res = backend_ref.subscriptions.get_user_payment_status(
+                            self._bearer_token(),
+                            order_id=qs.get("order_id", [""])[0],
+                            reference_id=qs.get("reference_id", [""])[0],
+                        )
+                        self._send_json(200 if ok else 401, res)
                     elif path == "/api/v1/support/info":
                         self._send_json(200, backend_ref.accounts.get_support_info())
                     elif path == "/api/v1/support/tickets":
@@ -1075,6 +1084,23 @@ class CentralUpdateHTTPSServer:
                         )
                         code = 200 if ok else (401 if "authentication" in res.get("error", "").lower() else 400)
                         self._send_json(code, res)
+                    elif path == "/api/v1/payments/reconcile":
+                        ok, res = backend_ref.subscriptions.reconcile_user_payment(
+                            session_token=self._bearer_token(),
+                            order_id=data.get("order_id", ""),
+                            reference_id=data.get("reference_id", ""),
+                            payment_id=data.get("payment_id", ""),
+                        )
+                        code = 200 if ok else (401 if "session" in res.get("error", "").lower() or "auth" in res.get("error", "").lower() else 400)
+                        self._send_json(code, res)
+                    elif path == "/api/v1/admin/payments/reconcile":
+                        sess = backend_ref._require_admin(self._bearer_token(), roles=["SUPER_ADMIN", "SEC_OPS"])
+                        ok, res = backend_ref.subscriptions.admin_reconcile_payment(
+                            order_id=data.get("order_id", ""),
+                            payment_id=data.get("payment_id", ""),
+                            admin_username=sess.get("username", "admin"),
+                        )
+                        self._send_json(200 if ok else 400, res)
                     elif path == "/api/v1/support/tickets":
                         ok, res = backend_ref.accounts.create_support_ticket(
                             session_token=self._bearer_token(),

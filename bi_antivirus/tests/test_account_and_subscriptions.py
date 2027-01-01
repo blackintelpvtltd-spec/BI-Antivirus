@@ -422,10 +422,10 @@ class AccountAndSubscriptionTests(unittest.TestCase):
             conn.close()
 
         migrated_db = AccountDatabase(v2_db_path)
-        self.assertEqual(7, migrated_db.SCHEMA_VERSION)
+        self.assertEqual(8, migrated_db.SCHEMA_VERSION)
         with migrated_db._connect() as mconn:
             ver = mconn.execute("SELECT MAX(version) FROM schema_meta").fetchone()[0]
-            self.assertEqual(7, ver)
+            self.assertEqual(8, ver)
             u = mconn.execute("SELECT email, account_status FROM users WHERE email = 'legacy@example.com'").fetchone()
             self.assertIsNotNone(u)
             self.assertEqual("ACTIVE", u["account_status"])
@@ -761,7 +761,7 @@ class AccountAndSubscriptionTests(unittest.TestCase):
             # 1. Health reports schema_version=5, schema_ready=True, storage_persistence
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/v1/health", timeout=5) as r:
                 h = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(7, h["schema_version"])
+            self.assertEqual(8, h["schema_version"])
             self.assertTrue(h["schema_ready"])
             self.assertEqual("ephemeral_testing", h["storage_persistence"])
 
@@ -1109,7 +1109,7 @@ class AccountAndSubscriptionTests(unittest.TestCase):
             with urllib.request.urlopen(req_ov, timeout=5) as r:
                 ov = json.loads(r.read().decode("utf-8"))
             self.assertEqual(1, ov["total_users"])
-            self.assertEqual(7, ov["schema_version"])
+            self.assertEqual(8, ov["schema_version"])
 
             req_el = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/admin/email-logs", headers={"Authorization": f"Bearer {admin_tok}"})
             with urllib.request.urlopen(req_el, timeout=5) as r:
@@ -1234,7 +1234,7 @@ class AccountAndSubscriptionTests(unittest.TestCase):
         self.assertEqual(1, m1["email_otps"])
         self.assertEqual(1, m1["sessions"])
         self.assertEqual(1, m1["rate_limits"])
-        self.assertEqual(6, m1["schema_meta"])
+        self.assertEqual(7, m1["schema_meta"])
         self.assertTrue(any("pg_get_serial_sequence('users', 'id')" in sql for sql, _ in pg.executed))
         self.assertTrue(any("pg_get_serial_sequence('email_otps', 'id')" in sql for sql, _ in pg.executed))
 

@@ -286,6 +286,54 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertEqual(analytics["total_successful_payments"], 1)
         self.assertEqual(analytics["refunded_payments"], 1)
 
+    def test_upi_no_email_webhook_reconciliation_and_exact_durations(self):
+        now = 1_700_000_000.0
+        tok = self._register_and_login("upiuser@gmail.com", now=now)
+        # 1. Exact 90-day duration for ₹249 3-month plan, even when Razorpay UPI webhook omits email & reference_id
+        ok_i, intent = self.subs.create_payment_link_intent(tok, "premium_3_months", now_ts=now + 10)
+        self.assertTrue(ok_i)
+        upi_webhook = {
+            "id": "evt_upi_no_email",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": "M3uHlvi"}},
+                "payment": {"entity": {"id": "pay_upi_noemail_1", "amount": 24900, "currency": "INR", "method": "upi"}},
+            },
+        }
+        wb = json.dumps(upi_webhook).encode("utf-8")
+        ok_w, res_w = self.subs.process_razorpay_webhook(wb, _sign_webhook(wb, self.webhook_secret), now_ts=now + 20)
+        self.assertTrue(ok_w, res_w)
+        self.assertAlmostEqual(res_w["expires_at"], now + 20 + 90 * 86400, delta=5.0)
+
+        # 2. Delayed activation repair via reconcile_user_payment (when DB payment is PAID but subscription row is FREE)
+        with self.db._lock, self.db._connect() as conn:
+            conn.execute("UPDATE subscriptions SET plan_id = 'free_standard', tier = 'FREE', status = 'FREE', expires_at = 0")
+            conn.commit()
+        ok_st, st_before = self.subs.get_user_payment_status(tok, reference_id=intent["reference_id"], now_ts=now + 30)
+        self.assertTrue(ok_st)
+        self.assertEqual(st_before["payment_status"], "PAID")
+        self.assertEqual(st_before["tier"], "FREE")
+
+        ok_rec, rec = self.subs.reconcile_user_payment(tok, reference_id=intent["reference_id"], now_ts=now + 35)
+        self.assertTrue(ok_rec, rec)
+        self.assertEqual(rec["tier"], "PREMIUM")
+        self.assertEqual(rec["subscription_status"], "ACTIVE")
+
+        # 3. 180-day renewal extends existing active subscription
+        ok_6, int6 = self.subs.create_payment_link_intent(tok, "premium_6_months", now_ts=now + 40)
+        self.assertTrue(ok_6)
+        w6 = json.dumps({
+            "id": "evt_6m_ok",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": "hHD7XNK", "reference_id": int6["reference_id"]}},
+                "payment": {"entity": {"id": "pay_6m_1", "amount": 39900, "currency": "INR", "method": "netbanking"}},
+            },
+        }).encode("utf-8")
+        ok_w6, res_w6 = self.subs.process_razorpay_webhook(w6, _sign_webhook(w6, self.webhook_secret), now_ts=now + 50)
+        self.assertTrue(ok_w6, res_w6)
+        self.assertGreater(res_w6["expires_at"], now + 35 + (90 + 180 - 1) * 86400)
+
     def test_support_tickets_isolation_and_admin_auth(self):
         now = 1_700_000_000.0
         tok_a = self._register_and_login("usera@example.com", now=now)

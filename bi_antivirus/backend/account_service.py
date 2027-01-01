@@ -246,7 +246,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 7
+    SCHEMA_VERSION = 8
 
     def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
@@ -509,6 +509,14 @@ class AccountDatabase:
                     CREATE INDEX IF NOT EXISTS idx_support_history_ticket_id ON support_ticket_status_history(ticket_id);
                     """
                 )
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (7,))
+            if current < 8:
+                # Non-destructive v7 -> v8 migration: webhook verification audit fields on payments
+                pay_cols = {r["name"] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}
+                if "webhook_status" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN webhook_status TEXT NOT NULL DEFAULT 'PENDING'")
+                if "verified_at" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN verified_at REAL NOT NULL DEFAULT 0")
                 conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
             conn.commit()
 

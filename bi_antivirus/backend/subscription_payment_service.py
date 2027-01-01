@@ -254,6 +254,7 @@ class SubscriptionPaymentService:
             "primary_gateway": "razorpay",
             "backup_gateway": "cashfree",
             "razorpay_configured": self.razorpay.is_configured(),
+            "webhook_secret_configured": bool(self.razorpay.webhook_secret),
             "cashfree_configured": self.cashfree.is_configured(),
             "live_payments_enabled": self.is_live_payments_enabled(),
             "autopay_enabled": False,
@@ -796,8 +797,8 @@ class SubscriptionPaymentService:
             expires_at = base_ts + duration
 
             conn.execute(
-                "UPDATE payments SET payment_id = ?, status = 'PAID', updated_at = ? WHERE order_id = ?",
-                (payment_id, now, order_id),
+                "UPDATE payments SET payment_id = ?, status = 'PAID', webhook_status = 'VERIFIED', verified_at = ?, updated_at = ? WHERE order_id = ?",
+                (payment_id, now, now, order_id),
             )
             conn.execute(
                 """
@@ -959,6 +960,19 @@ class SubscriptionPaymentService:
                 target_user = conn.execute("SELECT id, email FROM users WHERE email = ?", (note_email,)).fetchone()
             elif cust_email:
                 target_user = conn.execute("SELECT id, email FROM users WHERE email = ?", (cust_email,)).fetchone()
+            else:
+                # Unambiguous recent PENDING intent fallback for static Razorpay Payment Links when UPI omits email
+                recent_intents = conn.execute(
+                    """
+                    SELECT * FROM payments
+                    WHERE payment_link_id = ? AND amount_paise = ? AND status = 'PENDING' AND created_at >= ?
+                    ORDER BY id DESC
+                    """,
+                    (matched_plan["payment_link_id"], int(amt_raw), now - 1800),
+                ).fetchall()
+                if len(recent_intents) == 1:
+                    intent_row = recent_intents[0]
+                    target_user = conn.execute("SELECT id, email FROM users WHERE id = ?", (intent_row["user_id"],)).fetchone()
 
             if not target_user:
                 return False, {"error": "Unable to associate payment with a registered user."}
@@ -1253,6 +1267,174 @@ class SubscriptionPaymentService:
             "transactions": pay_rows,
             "subscriptions": sub_rows,
         }
+
+    def get_user_payment_status(
+        self,
+        session_token: str,
+        order_id: str = "",
+        reference_id: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        now = now_ts if now_ts is not None else time.time()
+        ok_sub, sub_state = self.get_user_subscription_state(session_token, now_ts=now)
+        if not ok_sub:
+            return False, sub_state
+        with self.db._lock, self.db._connect() as conn:
+            pay = None
+            if order_id.strip():
+                pay = conn.execute(
+                    "SELECT * FROM payments WHERE order_id = ? AND email = ? ORDER BY id DESC LIMIT 1",
+                    (order_id.strip(), sub_state["email"]),
+                ).fetchone()
+            elif reference_id.strip():
+                pay = conn.execute(
+                    "SELECT * FROM payments WHERE receipt_id = ? AND email = ? ORDER BY id DESC LIMIT 1",
+                    (reference_id.strip(), sub_state["email"]),
+                ).fetchone()
+            else:
+                pay = conn.execute(
+                    "SELECT * FROM payments WHERE email = ? ORDER BY id DESC LIMIT 1",
+                    (sub_state["email"],),
+                ).fetchone()
+            pay_dict = dict(pay) if pay else None
+        plan_meta = RAZORPAY_PAYMENT_LINK_CATALOG.get(
+            (pay_dict or {}).get("plan_id") or sub_state.get("plan_id", ""),
+            {},
+        )
+        return True, {
+            "email": sub_state["email"],
+            "payment_status": (pay_dict or {}).get("status", "NONE"),
+            "order_id": (pay_dict or {}).get("order_id", ""),
+            "reference_id": (pay_dict or {}).get("receipt_id", ""),
+            "payment_id": (pay_dict or {}).get("payment_id", ""),
+            "payment_link_id": (pay_dict or {}).get("payment_link_id", ""),
+            "plan_id": (pay_dict or {}).get("plan_id") or sub_state.get("plan_id", "free_standard"),
+            "plan_name": plan_meta.get("name", sub_state.get("plan_id", "BI Antivirus Free Plan")),
+            "amount_paise": int((pay_dict or {}).get("amount_paise") or 0),
+            "currency": (pay_dict or {}).get("currency", "INR"),
+            "duration_days": int(plan_meta.get("duration_days") or 0),
+            "webhook_status": (pay_dict or {}).get("webhook_status", "PENDING"),
+            "verified_at": float((pay_dict or {}).get("verified_at") or 0.0),
+            "subscription_status": sub_state["status"],
+            "tier": sub_state["tier"],
+            "activated_at": sub_state.get("activated_at", 0.0),
+            "expires_at": sub_state.get("expires_at", 0.0),
+        }
+
+    def reconcile_user_payment(
+        self,
+        session_token: str,
+        order_id: str = "",
+        reference_id: str = "",
+        payment_id: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Safely reconcile a user's payment from verified DB state or Razorpay server API (never trusts client)."""
+        now = now_ts if now_ts is not None else time.time()
+        ok_st, cur_state = self.get_user_payment_status(session_token, order_id=order_id, reference_id=reference_id, now_ts=now)
+        if not ok_st:
+            return False, cur_state
+
+        # 1. If payment is already PAID in DB but subscription is not ACTIVE (delayed activation), repair atomically
+        if cur_state["payment_status"] == "PAID" and cur_state["tier"] != "PREMIUM":
+            with self.db._lock, self.db._connect() as conn:
+                pay = conn.execute(
+                    "SELECT * FROM payments WHERE order_id = ? AND email = ?",
+                    (cur_state["order_id"], cur_state.get("email", "")),
+                ).fetchone()
+                if pay:
+                    plan_meta = RAZORPAY_PAYMENT_LINK_CATALOG.get(pay["plan_id"], {})
+                    dur = int(plan_meta.get("duration_days") or 30) * 86400
+                    exp = now + dur
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at, cancel_at_period_end, grace_until)
+                        VALUES (?, ?, 'PREMIUM', 'ACTIVE', ?, ?, 0, ?)
+                        """,
+                        (pay["user_id"], pay["plan_id"], now, exp, exp + self.grace_period_seconds),
+                    )
+                    self._log_sub_event(conn, pay["user_id"], pay["email"], "RECONCILED_ACTIVATION", "ACTIVE", f"order={pay['order_id']}", now)
+                    conn.commit()
+            return self.get_user_payment_status(session_token, order_id=cur_state["order_id"], now_ts=now)
+
+        # 2. If still PENDING and Razorpay API credentials are configured + payment_id is known, query Razorpay server-side
+        target_pay_id = (payment_id or cur_state.get("payment_id") or "").strip()
+        if cur_state["payment_status"] == "PENDING" and target_pay_id and self.razorpay.is_configured():
+            auth_b64 = base64.b64encode(f"{self.razorpay.key_id}:{self.razorpay.key_secret}".encode("utf-8")).decode("ascii")
+            req = urllib.request.Request(
+                f"https://api.razorpay.com/v1/payments/{target_pay_id}",
+                headers={"Authorization": f"Basic {auth_b64}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    rzp_pay = json.loads(resp.read().decode("utf-8"))
+                if str(rzp_pay.get("status", "")).lower() == "captured":
+                    self._activate_paid_order(
+                        order_id=cur_state["order_id"],
+                        payment_id=target_pay_id,
+                        expected_email=None,
+                        now=now,
+                        expected_amount_paise=int(rzp_pay.get("amount") or 0),
+                        expected_currency=str(rzp_pay.get("currency") or "INR"),
+                    )
+            except Exception as exc:
+                logger.warning("Razorpay reconciliation query failed: %s", type(exc).__name__)
+
+        return self.get_user_payment_status(session_token, order_id=cur_state.get("order_id", ""), reference_id=reference_id, now_ts=now)
+
+    def admin_reconcile_payment(
+        self,
+        order_id: str,
+        payment_id: str,
+        admin_username: str,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Admin-only reconciliation for paid-but-unactivated orders (requires verified PAID state or Razorpay API confirmation)."""
+        now = now_ts if now_ts is not None else time.time()
+        with self.db._lock, self.db._connect() as conn:
+            pay = conn.execute("SELECT * FROM payments WHERE order_id = ?", (order_id.strip(),)).fetchone()
+            if not pay:
+                return False, {"error": "Payment order not found."}
+            if pay["status"] == "PAID":
+                plan_meta = RAZORPAY_PAYMENT_LINK_CATALOG.get(pay["plan_id"], {})
+                dur = int(plan_meta.get("duration_days") or 30) * 86400
+                exp = now + dur
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO subscriptions(user_id, plan_id, tier, status, activated_at, expires_at, cancel_at_period_end, grace_until)
+                    VALUES (?, ?, 'PREMIUM', 'ACTIVE', ?, ?, 0, ?)
+                    """,
+                    (pay["user_id"], pay["plan_id"], now, exp, exp + self.grace_period_seconds),
+                )
+                self._log_sub_event(conn, pay["user_id"], pay["email"], "ADMIN_RECONCILE", "ACTIVE", f"by={admin_username} order={order_id}", now)
+                conn.commit()
+                return True, {"reconciled": True, "order_id": order_id, "status": "ACTIVE", "tier": "PREMIUM"}
+
+        target_pay_id = (payment_id or pay["payment_id"] or "").strip()
+        if not self.razorpay.is_configured() or not target_pay_id:
+            return False, {"error": "Razorpay API credentials and payment_id are required to verify a PENDING payment."}
+        auth_b64 = base64.b64encode(f"{self.razorpay.key_id}:{self.razorpay.key_secret}".encode("utf-8")).decode("ascii")
+        req = urllib.request.Request(
+            f"https://api.razorpay.com/v1/payments/{target_pay_id}",
+            headers={"Authorization": f"Basic {auth_b64}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                rzp_pay = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return False, {"error": "Unable to verify payment with Razorpay API."}
+        if str(rzp_pay.get("status", "")).lower() != "captured":
+            return False, {"error": f"Razorpay payment status is {rzp_pay.get('status', 'unknown')}, not captured."}
+        return self._activate_paid_order(
+            order_id=order_id.strip(),
+            payment_id=target_pay_id,
+            expected_email=None,
+            now=now,
+            expected_amount_paise=int(rzp_pay.get("amount") or 0),
+            expected_currency=str(rzp_pay.get("currency") or "INR"),
+        )
 
     # --- Admin APIs (Phase 8) ---
 

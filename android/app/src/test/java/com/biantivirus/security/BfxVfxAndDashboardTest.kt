@@ -288,4 +288,87 @@ class BfxVfxAndDashboardTest {
             worker.join(1000)
         }
     }
+
+    @Test
+    fun `android returning from razorpay reconciles pending payment and unlocks premium automatically`() {
+        var reconciledPaid = false
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val worker = thread(isDaemon = true) {
+            while (running.get()) {
+                val sock = try { server.accept() } catch (_: Exception) { break }
+                try {
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                    val requestLine = reader.readLine() ?: ""
+                    var contentLen = 0
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.lowercase().startsWith("content-length:")) {
+                            contentLen = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                        }
+                    }
+                    if (contentLen > 0) {
+                        val buf = CharArray(contentLen)
+                        var read = 0
+                        while (read < contentLen) {
+                            val r = reader.read(buf, read, contentLen - read)
+                            if (r <= 0) break
+                            read += r
+                        }
+                    }
+                    val respBody = when {
+                        requestLine.contains("/api/v1/auth/login") ->
+                            """{"session_token":"tok_prem_1","user":{"email":"prem@gmail.com","email_verified":true},"subscription":{"tier":"FREE"}}"""
+                        requestLine.contains("/api/v1/payments/link/intent") ->
+                            """{"plan_id":"premium_monthly","payment_link_url":"https://rzp.io/rzp/YLdek4E","reference_id":"BIPL-99"}"""
+                        requestLine.contains("/api/v1/payments/reconcile") || requestLine.contains("/api/v1/payments/status") ->
+                            if (!reconciledPaid) {
+                                """{"payment_status":"PENDING","plan_id":"premium_monthly","plan_name":"BI Antivirus Premium (Monthly)","amount_paise":9900,"currency":"INR","duration_days":30,"subscription_status":"FREE","tier":"FREE"}"""
+                            } else {
+                                """{"payment_status":"PAID","plan_id":"premium_monthly","plan_name":"BI Antivirus Premium (Monthly)","amount_paise":9900,"currency":"INR","duration_days":30,"subscription_status":"ACTIVE","tier":"PREMIUM","activated_at":1700000000.0,"expires_at":1702592000.0}"""
+                            }
+                        else -> "{}"
+                    }
+                    val bodyBytes = respBody.toByteArray(Charsets.UTF_8)
+                    val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().use { out ->
+                        out.write(headers.toByteArray(Charsets.UTF_8))
+                        out.write(bodyBytes)
+                        out.flush()
+                    }
+                } finally {
+                    try { sock.close() } catch (_: Exception) {}
+                }
+            }
+        }
+        try {
+            val mgr = AccountManager(context = null, backendUrlOverride = "http://127.0.0.1:${server.localPort}")
+            assertTrue(mgr.login("prem@gmail.com", "Strong#123").success)
+            val intent = mgr.createPaymentLinkIntent("premium_monthly")
+            assertTrue(intent.success)
+            assertEquals("BIPL-99", mgr.getPendingPaymentRef())
+
+            // Before webhook arrives: still PENDING, not PREMIUM
+            val pendingRes = mgr.reconcilePayment(referenceId = "BIPL-99")
+            assertTrue(pendingRes.success)
+            assertEquals("PENDING", pendingRes.paymentStatus)
+            assertEquals(com.biantivirus.security.core.Edition.FREE, mgr.getUiState().edition)
+            assertEquals("BIPL-99", mgr.getPendingPaymentRef())
+
+            // After webhook arrives: automatic Premium unlock & pending ref cleared
+            reconciledPaid = true
+            val paidRes = mgr.reconcilePayment(referenceId = "BIPL-99")
+            assertTrue(paidRes.success)
+            assertEquals("PAID", paidRes.paymentStatus)
+            assertEquals("ACTIVE", paidRes.subscriptionStatus)
+            assertEquals("PREMIUM", paidRes.tier)
+            assertEquals(com.biantivirus.security.core.Edition.PREMIUM, mgr.getUiState().edition)
+            assertEquals("", mgr.getPendingPaymentRef())
+        } finally {
+            running.set(false)
+            try { server.close() } catch (_: Exception) {}
+            worker.join(1000)
+        }
+    }
 }

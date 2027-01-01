@@ -22,6 +22,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.biantivirus.security.core.PaymentStatusResult
+import kotlinx.coroutines.delay
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -49,11 +54,13 @@ fun LicenseScreen(
     accountManager: AccountManager? = null,
     isGuest: Boolean = false,
     onRequireAuthClick: () -> Unit = {},
-    onSupportClick: () -> Unit = {}
+    onSupportClick: () -> Unit = {},
+    onEntitlementsUpdated: () -> Unit = {}
 ) {
     val scrollState = rememberScrollState()
     var keyInput by rememberSaveable { mutableStateOf("") }
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val acctMgr = remember(context, accountManager) { accountManager ?: AccountManager(context) }
 
@@ -63,6 +70,54 @@ fun LicenseScreen(
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var paymentBannerIsError by remember { mutableStateOf(false) }
     var activePaymentPlanId by remember { mutableStateOf<String?>(null) }
+    var isVerifyingPayment by remember { mutableStateOf(false) }
+    var pendingRef by rememberSaveable { mutableStateOf(acctMgr.getPendingPaymentRef()) }
+    var paidSuccessResult by remember { mutableStateOf<PaymentStatusResult?>(null) }
+
+    suspend fun verifyAndRefreshEntitlements(refId: String, poll: Boolean) {
+        if (isGuest || isVerifyingPayment) return
+        isVerifyingPayment = true
+        paymentBannerIsError = false
+        statusMessage = "Verifying payment with BI Antivirus server..."
+        try {
+            val maxAttempts = if (poll) 6 else 1
+            var lastRes: PaymentStatusResult? = null
+            for (attempt in 1..maxAttempts) {
+                val res = withContext(Dispatchers.IO) {
+                    acctMgr.reconcilePayment(referenceId = refId)
+                }
+                lastRes = res
+                if (res.success && res.paymentStatus == "PAID" && res.tier == "PREMIUM") {
+                    subState = withContext(Dispatchers.IO) { acctMgr.fetchSubscriptionState() }
+                    val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+                    if (h.success) history = h.items
+                    pendingRef = ""
+                    paidSuccessResult = res
+                    paymentBannerIsError = false
+                    statusMessage = "Payment Successful! ${res.planName} is now ACTIVE."
+                    onEntitlementsUpdated()
+                    return
+                }
+                if (res.success && res.paymentStatus in listOf("FAILED", "CANCELLED", "EXPIRED", "REFUNDED")) {
+                    pendingRef = ""
+                    paymentBannerIsError = true
+                    statusMessage = "Payment ${res.paymentStatus.lowercase()}. Premium was not activated."
+                    val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+                    if (h.success) history = h.items
+                    return
+                }
+                if (attempt < maxAttempts) delay(2500L)
+            }
+            subState = withContext(Dispatchers.IO) { acctMgr.fetchSubscriptionState() }
+            val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
+            if (h.success) history = h.items
+            paymentBannerIsError = false
+            statusMessage = lastRes?.message?.takeIf { it.isNotBlank() }
+                ?: "Payment is still PENDING confirmation. Tap Retry Verification once Razorpay confirms."
+        } finally {
+            isVerifyingPayment = false
+        }
+    }
 
     fun launchPlanPayment(planId: String) {
         if (isGuest) {
@@ -79,13 +134,14 @@ fun LicenseScreen(
                     acctMgr.createPaymentLinkIntent(planId)
                 }
                 if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
+                    pendingRef = intentRes.referenceId
                     val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(intentRes.paymentLinkUrl)).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     try {
                         context.startActivity(browserIntent)
                         paymentBannerIsError = false
-                        statusMessage = "Payment link opened (${intentRes.referenceId}). Premium activates only after server webhook confirmation — tap Refresh after paying."
+                        statusMessage = "Payment link opened (${intentRes.referenceId}). Return to app after paying for automatic verification."
                     } catch (_: Exception) {
                         paymentBannerIsError = true
                         statusMessage = "No browser app found to open Razorpay link: ${intentRes.paymentLinkUrl}"
@@ -102,6 +158,16 @@ fun LicenseScreen(
         }
     }
 
+    DisposableEffect(lifecycleOwner, pendingRef, isGuest) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && !isGuest && pendingRef.isNotBlank()) {
+                scope.launch { verifyAndRefreshEntitlements(pendingRef, poll = true) }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             val (_, p) = acctMgr.fetchSubscriptionPlans()
@@ -111,9 +177,12 @@ fun LicenseScreen(
             subState = s
             history = h.items
         }
+        if (!isGuest && pendingRef.isNotBlank()) {
+            verifyAndRefreshEntitlements(pendingRef, poll = true)
+        }
     }
 
-    val isPremium = status.isPremium
+    val isPremium = !isGuest && (status.isPremium || (subState.tier == "PREMIUM" && subState.status in listOf("ACTIVE", "CANCELLED", "PAST_DUE")))
     val badgeColor = if (isPremium) StatusSafe else GoldAccent
 
     Box(
@@ -478,13 +547,28 @@ fun LicenseScreen(
                     }
 
                     val pendingCount = history.count { it.status == "PENDING" }
-                    if (pendingCount > 0) {
+                    if (pendingCount > 0 || pendingRef.isNotBlank()) {
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "Pending Payments: $pendingCount — Waiting for Razorpay webhook confirmation.",
-                            color = StatusWarning,
-                            fontSize = 11.sp
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isVerifyingPayment) "Verifying payment..." else "Pending verification — tap Retry Verification after paying.",
+                                color = StatusWarning,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                enabled = !isVerifyingPayment,
+                                onClick = { scope.launch { verifyAndRefreshEntitlements(pendingRef, poll = false) } },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(if (isVerifyingPayment) "Checking..." else "Retry Verification", color = GoldAccent, fontSize = 11.sp)
+                            }
+                        }
                     }
 
                     statusMessage?.let { msg ->
@@ -525,6 +609,37 @@ fun LicenseScreen(
                 }
             }
         }
+    }
+
+    paidSuccessResult?.let { res ->
+        val fmt = remember { SimpleDateFormat("dd MMM yyyy", Locale.US) }
+        val actStr = if (res.activatedAt > 0.0) fmt.format(Date((res.activatedAt * 1000.0).toLong())) else "Today"
+        val expStr = if (res.expiresAt > 0.0) fmt.format(Date((res.expiresAt * 1000.0).toLong())) else "—"
+        AlertDialog(
+            onDismissRequest = { paidSuccessResult = null },
+            containerColor = BgCard,
+            title = { Text("Payment Successful!", color = StatusSafe, fontWeight = FontWeight.ExtraBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Plan: ${res.planName}", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Amount Paid: ${res.currency} ${res.amountPaise / 100.0}", color = GoldAccent, fontSize = 13.sp)
+                    if (res.durationDays > 0) {
+                        Text("Duration: ${res.durationDays} days", color = TextSecondary, fontSize = 12.sp)
+                    }
+                    Text("Activated: $actStr", color = TextSecondary, fontSize = 12.sp)
+                    Text("Expires: $expStr", color = TextSecondary, fontSize = 12.sp)
+                    Text("Status: PREMIUM ACTIVE", color = StatusSafe, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { paidSuccessResult = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = BgDarkest)
+                ) {
+                    Text("Continue", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 }
 

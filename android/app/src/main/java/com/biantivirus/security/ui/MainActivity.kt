@@ -954,6 +954,10 @@ class MainActivity : FragmentActivity() {
                             onSupportClick = {
                                 navigateTo(CurrentScreen.SUPPORT)
                             },
+                            onEntitlementsUpdated = {
+                                licenseSummary = app.licenseManager.getStatusSummary()
+                                accountUiState = accountManager.getUiState(licenseSummary, isGuestMode = isGuestMode)
+                            },
                             onRequireAuthClick = {
                                 pendingFeatureLabel = "License Activation"
                                 guestAuthReturnScreen = CurrentScreen.LICENSE
@@ -1371,6 +1375,15 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissions()
+        if (accountManager.isSignedIn()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                accountManager.fetchSubscriptionState()
+                accountManager.fetchFeatureEntitlements()
+                withContext(Dispatchers.Main) {
+                    accountUiState = accountManager.getUiState(licenseSummary, isGuestMode = isGuestMode)
+                }
+            }
+        }
     }
 
     private fun refreshSecurityScore() {

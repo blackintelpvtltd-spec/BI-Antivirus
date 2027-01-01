@@ -87,7 +87,7 @@ fun DashboardScreen(
     val motionEnabled = vfxTier != VfxTier.MINIMAL
 
     val isGuest = accountState?.isGuest == true || accountState?.isSignedIn != true
-    val isPremium = !isGuest && (licenseSummary?.isPremium ?: false)
+    val isPremium = !isGuest && ((licenseSummary?.isPremium == true) || (accountState?.edition == com.biantivirus.security.core.Edition.PREMIUM))
     val hasRealScore = scoreReport != null
     val score = scoreReport?.overallScore ?: 0
     val statusText = scoreReport?.statusText ?: "READY"

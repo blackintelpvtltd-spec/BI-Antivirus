@@ -201,8 +201,29 @@
     const tbody = document.getElementById("p-tx-body");
     if (!tbody) return;
     tbody.innerHTML = rows.length
-      ? rows.map((p) => `<tr><td class="mono">${esc(p.email)}</td><td>${esc(p.plan_id)}</td><td>${esc(p.method)}</td><td>${esc(p.currency)} ${(Number(p.amount_paise || 0) / 100).toFixed(2)}</td><td class="mono">${esc(p.payment_id || p.receipt_id || p.order_id)}</td><td><span class="badge">${esc(p.status)}</span></td></tr>`).join("")
-      : `<tr><td colspan="6" class="muted">No matching payment transactions.</td></tr>`;
+      ? rows.map((p) => {
+          const verAt = p.verified_at ? new Date(p.verified_at * 1000).toISOString().slice(0, 16).replace("T", " ") : "—";
+          const wh = p.webhook_status || "PENDING";
+          const actBtn = p.status === "PENDING" || p.status === "PAID"
+            ? `<button type="button" class="btn-outline btn-sm" data-reconcile="${esc(p.order_id)}" data-payid="${esc(p.payment_id || "")}">Reconcile</button>`
+            : "—";
+          return `<tr><td class="mono">${esc(p.email)}</td><td>${esc(p.plan_id)}</td><td>${esc(p.method)}</td><td>${esc(p.currency)} ${(Number(p.amount_paise || 0) / 100).toFixed(2)}</td><td class="mono">${esc(p.payment_id || p.receipt_id || p.order_id)}<br><span class="muted small">${esc(p.payment_link_id || "")}</span></td><td><span class="badge">${esc(p.status)}</span><br><span class="muted small">WH: ${esc(wh)} (${esc(verAt)})</span></td><td>${actBtn}</td></tr>`;
+        }).join("")
+      : `<tr><td colspan="7" class="muted">No matching payment transactions.</td></tr>`;
+    tbody.querySelectorAll("button[data-reconcile]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tok = sessionStorage.getItem(A_TOK) || "";
+        const oid = btn.dataset.reconcile;
+        const pid = btn.dataset.payid || "";
+        const r = await api("/api/v1/admin/payments/reconcile", "POST", { order_id: oid, payment_id: pid }, tok);
+        if (r.ok) {
+          showToast("Payment reconciled and subscription updated.");
+          await loadAdminPayments();
+        } else {
+          showToast(r.data.error || "Reconciliation requires verified payment.", true);
+        }
+      });
+    });
   }
 
   async function loadAdminPayments() {

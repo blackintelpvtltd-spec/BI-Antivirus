@@ -103,6 +103,24 @@ data class PaymentLinkIntentResult(
     val message: String = ""
 )
 
+data class PaymentStatusResult(
+    val success: Boolean,
+    val paymentStatus: String = "NONE",
+    val orderId: String = "",
+    val referenceId: String = "",
+    val paymentId: String = "",
+    val planId: String = "free_standard",
+    val planName: String = "BI Antivirus Free Plan",
+    val amountPaise: Int = 0,
+    val currency: String = "INR",
+    val durationDays: Int = 0,
+    val subscriptionStatus: String = "FREE",
+    val tier: String = "FREE",
+    val activatedAt: Double = 0.0,
+    val expiresAt: Double = 0.0,
+    val message: String = ""
+)
+
 data class SupportFaqItem(
     val id: String,
     val category: String,
@@ -198,6 +216,8 @@ class AccountManager(
         const val OTP_MAX_ATTEMPTS = 5
         const val LOGIN_MAX_FAILS = 5
         const val LOGIN_LOCKOUT_MS = 5 * 60 * 1000L
+        private const val KEY_PENDING_PAYMENT_REF = "acc_pending_payment_ref"
+        private const val KEY_PENDING_PAYMENT_PLAN = "acc_pending_payment_plan"
 
         val CANONICAL_PAYMENT_LINKS: Map<String, String> = mapOf(
             "trial_7d" to "https://rzp.io/rzp/aAOKXgPb",
@@ -837,10 +857,11 @@ class AccountManager(
             return SubscriptionStateResult(false, message = json.optString("error", "Unable to fetch subscription status."))
         }
         val tier = json.optString("tier", "FREE")
-        putStr(KEY_PLAN_TIER, tier)
+        val status = json.optString("status", "FREE")
+        putStr(KEY_PLAN_TIER, if (tier == "PREMIUM" && status in listOf("ACTIVE", "CANCELLED", "PAST_DUE")) Edition.PREMIUM.name else Edition.FREE.name)
         return SubscriptionStateResult(
             success = true,
-            status = json.optString("status", "FREE"),
+            status = status,
             tier = tier,
             planId = json.optString("plan_id", "free"),
             activatedAt = json.optDouble("activated_at", 0.0),
@@ -992,6 +1013,7 @@ class AccountManager(
         if (!validUrl) {
             return PaymentLinkIntentResult(false, message = urlOrErr)
         }
+        savePendingPaymentIntent(json.optString("reference_id", ""), cleanPlanId)
         return PaymentLinkIntentResult(
             success = true,
             planId = cleanPlanId,
@@ -999,6 +1021,84 @@ class AccountManager(
             referenceId = json.optString("reference_id", ""),
             message = json.optString("message", "Payment link ready. Premium activates after server webhook verification.")
         )
+    }
+
+    fun savePendingPaymentIntent(referenceId: String, planId: String) {
+        putStr(KEY_PENDING_PAYMENT_REF, referenceId.trim())
+        putStr(KEY_PENDING_PAYMENT_PLAN, planId.trim())
+    }
+
+    fun getPendingPaymentRef(): String = getStr(KEY_PENDING_PAYMENT_REF)
+    fun getPendingPaymentPlan(): String = getStr(KEY_PENDING_PAYMENT_PLAN)
+
+    fun clearPendingPaymentIntent() {
+        putStr(KEY_PENDING_PAYMENT_REF, "")
+        putStr(KEY_PENDING_PAYMENT_PLAN, "")
+    }
+
+    private fun parsePaymentStatusJson(json: JSONObject): PaymentStatusResult {
+        val payStatus = json.optString("payment_status", "NONE")
+        val subStatus = json.optString("subscription_status", "FREE")
+        val tier = json.optString("tier", "FREE")
+        val isActivePrem = tier == "PREMIUM" && subStatus in listOf("ACTIVE", "CANCELLED", "PAST_DUE")
+        putStr(KEY_PLAN_TIER, if (isActivePrem) Edition.PREMIUM.name else Edition.FREE.name)
+        if (payStatus in listOf("PAID", "FAILED", "CANCELLED", "EXPIRED", "REFUNDED")) {
+            clearPendingPaymentIntent()
+        }
+        return PaymentStatusResult(
+            success = true,
+            paymentStatus = payStatus,
+            orderId = json.optString("order_id", ""),
+            referenceId = json.optString("reference_id", ""),
+            paymentId = json.optString("payment_id", ""),
+            planId = json.optString("plan_id", "free_standard"),
+            planName = json.optString("plan_name", "BI Antivirus Free Plan"),
+            amountPaise = json.optInt("amount_paise", 0),
+            currency = json.optString("currency", "INR"),
+            durationDays = json.optInt("duration_days", 0),
+            subscriptionStatus = subStatus,
+            tier = tier,
+            activatedAt = json.optDouble("activated_at", 0.0),
+            expiresAt = json.optDouble("expires_at", 0.0),
+            message = if (isActivePrem) "Premium Active" else "Payment status: $payStatus"
+        )
+    }
+
+    fun fetchPaymentStatus(referenceId: String = "", orderId: String = ""): PaymentStatusResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return PaymentStatusResult(false, message = "Sign in required to check payment status.")
+        }
+        val params = mutableListOf<String>()
+        if (referenceId.isNotBlank()) params.add("reference_id=${java.net.URLEncoder.encode(referenceId.trim(), "UTF-8")}")
+        if (orderId.isNotBlank()) params.add("order_id=${java.net.URLEncoder.encode(orderId.trim(), "UTF-8")}")
+        val qs = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+        val (code, json) = httpJsonRequest("GET", "/api/v1/payments/status$qs", bearerToken = tok, timeoutMs = 15000)
+        if (code == 401) {
+            return PaymentStatusResult(false, message = "Session expired. Please sign in again.")
+        }
+        if (code !in 200..299) {
+            return PaymentStatusResult(false, message = json.optString("error", "Unable to check payment status."))
+        }
+        return parsePaymentStatusJson(json)
+    }
+
+    fun reconcilePayment(referenceId: String = "", orderId: String = ""): PaymentStatusResult {
+        val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
+        if (getBackendBaseUrl().isBlank() || tok.isBlank()) {
+            return PaymentStatusResult(false, message = "Sign in required to verify payment.")
+        }
+        val body = JSONObject()
+        if (referenceId.isNotBlank()) body.put("reference_id", referenceId.trim())
+        if (orderId.isNotBlank()) body.put("order_id", orderId.trim())
+        val (code, json) = httpJsonRequest("POST", "/api/v1/payments/reconcile", body, bearerToken = tok, timeoutMs = 15000)
+        if (code == 401) {
+            return PaymentStatusResult(false, message = "Session expired. Please sign in again.")
+        }
+        if (code !in 200..299) {
+            return PaymentStatusResult(false, message = json.optString("error", "Verification failed."))
+        }
+        return parsePaymentStatusJson(json)
     }
 
     fun fetchSupportInfo(): SupportInfoResult {
