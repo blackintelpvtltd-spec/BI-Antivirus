@@ -334,6 +334,33 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertTrue(ok_w6, res_w6)
         self.assertGreater(res_w6["expires_at"], now + 35 + (90 + 180 - 1) * 86400)
 
+    def test_repeated_monthly_purchases_plink_id_and_history_retention(self):
+        now = 1_700_000_000.0
+        tok = self._register_and_login("repeat@gmail.com", now=now)
+        for idx in range(1, 4):
+            ok_i, intent = self.subs.create_payment_link_intent(tok, "premium_monthly", now_ts=now + idx * 10)
+            self.assertTrue(ok_i)
+            payload = {
+                "id": f"evt_rep_{idx}",
+                "event": "payment_link.paid",
+                "payload": {
+                    "payment_link": {"entity": {"id": "plink_UIdLCR9EjgYfZC", "reference_id": intent["reference_id"]}},
+                    "payment": {"entity": {"id": f"pay_rep_{idx}", "amount": 9900, "currency": "INR", "method": "upi"}},
+                },
+            }
+            wb = json.dumps(payload).encode("utf-8")
+            ok_w, res_w = self.subs.process_razorpay_webhook(wb, _sign_webhook(wb, self.webhook_secret), now_ts=now + idx * 10 + 5)
+            self.assertTrue(ok_w, res_w)
+
+        ok_h, hist = self.subs.get_user_payment_history(tok, now_ts=now + 100)
+        self.assertTrue(ok_h)
+        self.assertEqual(len(hist), 3)
+        self.assertTrue(all(h["status"] == "PAID" for h in hist))
+        ok_s, sub = self.subs.get_user_subscription_state(tok, now_ts=now + 100)
+        self.assertTrue(ok_s)
+        self.assertEqual(sub["tier"], "PREMIUM")
+        self.assertGreater(sub["expires_at"], now + 89 * 86400)
+
     def test_support_tickets_isolation_and_admin_auth(self):
         now = 1_700_000_000.0
         tok_a = self._register_and_login("usera@example.com", now=now)

@@ -41,6 +41,7 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "duration_days": 7,
         "billing_period": "7_DAYS_TRIAL",
         "payment_link_id": "aAOKXgPb",
+        "razorpay_plink_id": "plink_UIekMu2a6rxwCX",
         "payment_link_url": "https://rzp.io/rzp/aAOKXgPb",
         "is_trial": True,
     },
@@ -54,6 +55,7 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "duration_days": 30,
         "billing_period": "MONTHLY",
         "payment_link_id": "YLdek4E",
+        "razorpay_plink_id": "plink_UIdLCR9EjgYfZC",
         "payment_link_url": "https://rzp.io/rzp/YLdek4E",
         "is_trial": False,
     },
@@ -67,6 +69,7 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "duration_days": 90,
         "billing_period": "3_MONTHS",
         "payment_link_id": "M3uHlvi",
+        "razorpay_plink_id": "plink_UIeljr5sSUUu13",
         "payment_link_url": "https://rzp.io/rzp/M3uHlvi",
         "is_trial": False,
     },
@@ -80,6 +83,7 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "duration_days": 180,
         "billing_period": "6_MONTHS",
         "payment_link_id": "hHD7XNK",
+        "razorpay_plink_id": "plink_UIemRherh4XV6H",
         "payment_link_url": "https://rzp.io/rzp/hHD7XNK",
         "is_trial": False,
     },
@@ -205,6 +209,49 @@ class RazorpayAdapter:
             return False, {"error": f"Payment gateway rejected order (HTTP {exc.code})."}
         except Exception as exc:
             logger.warning("Razorpay order creation failed: %s", type(exc).__name__)
+            return False, {"error": "Payment gateway temporarily unavailable."}
+
+    def create_payment_link(
+        self,
+        amount_paise: int,
+        currency: str,
+        description: str,
+        reference_id: str,
+        customer_email: str,
+        notes: Dict[str, str],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Create a fresh per-user Razorpay Payment Link via POST /v1/payment_links."""
+        if not self.is_configured():
+            return False, {"error": "Razorpay API credentials are not configured."}
+        auth_b64 = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode("utf-8")).decode("ascii")
+        payload = json.dumps(
+            {
+                "amount": int(amount_paise),
+                "currency": currency,
+                "description": description[:120],
+                "reference_id": reference_id[:40],
+                "customer": {"email": customer_email},
+                "notify": {"email": False, "sms": False},
+                "notes": notes,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.razorpay.com/v1/payment_links",
+            data=payload,
+            headers={
+                "Authorization": f"Basic {auth_b64}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return True, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            logger.warning("Razorpay payment_link creation HTTP %s", exc.code)
+            return False, {"error": f"Payment gateway rejected payment link (HTTP {exc.code})."}
+        except Exception as exc:
+            logger.warning("Razorpay payment_link creation failed: %s", type(exc).__name__)
             return False, {"error": "Payment gateway temporarily unavailable."}
 
     def verify_checkout_signature(self, order_id: str, payment_id: str, signature: str) -> bool:
@@ -796,9 +843,17 @@ class SubscriptionPaymentService:
                     base_ts = existing_exp
             expires_at = base_ts + duration
 
+            dur_days = int(catalog_entry.get("duration_days") or (365 if plan.get("billing_period") == "YEARLY" else 30))
+            actual_amt = int(expected_amount_paise if expected_amount_paise is not None else pay["amount_paise"])
             conn.execute(
-                "UPDATE payments SET payment_id = ?, status = 'PAID', webhook_status = 'VERIFIED', verified_at = ?, updated_at = ? WHERE order_id = ?",
-                (payment_id, now, now, order_id),
+                """
+                UPDATE payments
+                SET payment_id = ?, status = 'PAID', webhook_status = 'VERIFIED',
+                    reconciliation_status = 'VERIFIED', duration_days = ?, actual_amount_paise = ?,
+                    paid_at = ?, activated_at = ?, expires_at = ?, verified_at = ?, updated_at = ?
+                WHERE order_id = ?
+                """,
+                (payment_id, dur_days, actual_amt, now, now, expires_at, now, now, order_id),
             )
             conn.execute(
                 """
@@ -852,23 +907,48 @@ class SubscriptionPaymentService:
 
             ref_id = f"BIPL-{user['id']}-{int(now)}-{secrets.token_hex(3).upper()}"
             order_id = f"pl_intent_{secrets.token_hex(6)}"
+            link_id = plan["payment_link_id"]
+            link_url = plan["payment_link_url"]
+            is_dynamic = False
+
+            # When Razorpay API keys are configured, generate a fresh per-user Payment Link so it is never pre-consumed
+            if self.razorpay.is_configured():
+                ok_dyn, dyn = self.razorpay.create_payment_link(
+                    amount_paise=int(plan["amount_paise"]),
+                    currency=plan["currency"],
+                    description=plan["name"],
+                    reference_id=ref_id,
+                    customer_email=user["email"],
+                    notes={
+                        "user_id": str(user["id"]),
+                        "email": user["email"],
+                        "plan_id": plan["plan_id"],
+                        "reference_id": ref_id,
+                    },
+                )
+                if ok_dyn and dyn.get("short_url") and dyn.get("id"):
+                    link_id = str(dyn["id"]).strip()
+                    link_url = str(dyn["short_url"]).strip()
+                    is_dynamic = True
+
             conn.execute(
                 """
                 INSERT INTO payments(
-                    order_id, payment_id, user_id, email, plan_id, amount_paise, currency,
-                    method, status, receipt_id, payment_link_id, gateway, created_at, updated_at
+                    order_id, payment_id, user_id, email, plan_id, duration_days, amount_paise, currency,
+                    method, status, receipt_id, payment_link_id, gateway, reconciliation_status, created_at, updated_at
                 )
-                VALUES (?, '', ?, ?, ?, ?, ?, 'payment_link', 'PENDING', ?, ?, 'razorpay', ?, ?)
+                VALUES (?, '', ?, ?, ?, ?, ?, ?, 'payment_link', 'PENDING', ?, ?, 'razorpay', 'PENDING', ?, ?)
                 """,
                 (
                     order_id,
                     user["id"],
                     user["email"],
                     plan["plan_id"],
+                    int(plan["duration_days"]),
                     int(plan["amount_paise"]),
                     plan["currency"],
                     ref_id,
-                    plan["payment_link_id"],
+                    link_id,
                     now,
                     now,
                 ),
@@ -879,7 +959,7 @@ class SubscriptionPaymentService:
                 user["email"],
                 "PAYMENT_LINK_INTENT",
                 "PENDING",
-                f"plan={plan['plan_id']} link={plan['payment_link_id']} ref={ref_id}",
+                f"plan={plan['plan_id']} link={link_id} dynamic={is_dynamic} ref={ref_id}",
                 now,
             )
             conn.commit()
@@ -890,8 +970,9 @@ class SubscriptionPaymentService:
             "amount_paise": plan["amount_paise"],
             "currency": plan["currency"],
             "duration_days": plan["duration_days"],
-            "payment_link_id": plan["payment_link_id"],
-            "payment_link_url": plan["payment_link_url"],
+            "payment_link_id": link_id,
+            "payment_link_url": link_url,
+            "dynamic_link": is_dynamic,
             "reference_id": ref_id,
             "order_id": order_id,
             "status": "PENDING",
@@ -919,9 +1000,20 @@ class SubscriptionPaymentService:
 
         matched_plan = None
         for plan in RAZORPAY_PAYMENT_LINK_CATALOG.values():
-            if plan["payment_link_id"] in link_candidates:
+            if plan["payment_link_id"] in link_candidates or plan.get("razorpay_plink_id", "") in link_candidates:
                 matched_plan = plan
                 break
+        if not matched_plan and link_candidates:
+            with self.db._lock, self.db._connect() as conn:
+                for cand in link_candidates:
+                    dyn_row = conn.execute(
+                        "SELECT plan_id FROM payments WHERE payment_link_id = ? ORDER BY id DESC LIMIT 1",
+                        (cand,),
+                    ).fetchone()
+                    if dyn_row and dyn_row["plan_id"] in RAZORPAY_PAYMENT_LINK_CATALOG:
+                        matched_plan = dict(RAZORPAY_PAYMENT_LINK_CATALOG[dyn_row["plan_id"]])
+                        matched_plan["payment_link_id"] = cand
+                        break
         if not matched_plan:
             return False, {"error": "Unrecognized Razorpay payment-link ID."}
 

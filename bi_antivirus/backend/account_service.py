@@ -246,7 +246,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 8
+    SCHEMA_VERSION = 9
 
     def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
@@ -517,6 +517,22 @@ class AccountDatabase:
                     conn.execute("ALTER TABLE payments ADD COLUMN webhook_status TEXT NOT NULL DEFAULT 'PENDING'")
                 if "verified_at" not in pay_cols:
                     conn.execute("ALTER TABLE payments ADD COLUMN verified_at REAL NOT NULL DEFAULT 0")
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (8,))
+            if current < 9:
+                # Non-destructive v8 -> v9 migration: complete per-transaction payment audit fields
+                pay_cols = {r["name"] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}
+                if "duration_days" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 0")
+                if "actual_amount_paise" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN actual_amount_paise INTEGER NOT NULL DEFAULT 0")
+                if "reconciliation_status" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN reconciliation_status TEXT NOT NULL DEFAULT 'PENDING'")
+                if "paid_at" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN paid_at REAL NOT NULL DEFAULT 0")
+                if "activated_at" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN activated_at REAL NOT NULL DEFAULT 0")
+                if "expires_at" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
                 conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
             conn.commit()
 

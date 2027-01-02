@@ -112,6 +112,8 @@ class BfxVfxAndDashboardTest {
         assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "https://rzp.io/rzp/YLdek4E").first)
         assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://rzp.io/rzp/hHD7XNK").first)
         assertFalse(AccountManager.validatePaymentLinkResponse("unknown_plan", "https://rzp.io/rzp/aAOKXgPb").first)
+        assertTrue(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://rzp.io/i/dyn123", allowDynamicRazorpayLink = true).first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://evil.example/pay", allowDynamicRazorpayLink = true).first)
     }
 
     @Test

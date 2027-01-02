@@ -229,17 +229,22 @@ class AccountManager(
         fun resolveExpectedPaymentLinkUrl(planId: String): String? =
             CANONICAL_PAYMENT_LINKS[planId.trim()]
 
-        fun validatePaymentLinkResponse(planId: String, returnedUrl: String): Pair<Boolean, String> {
+        fun validatePaymentLinkResponse(
+            planId: String,
+            returnedUrl: String,
+            allowDynamicRazorpayLink: Boolean = false
+        ): Pair<Boolean, String> {
             val expected = resolveExpectedPaymentLinkUrl(planId)
                 ?: return false to "Unknown subscription plan ($planId)."
             val clean = returnedUrl.trim()
             if (clean.isBlank()) {
                 return false to "Payment link URL was empty. Please try again."
             }
-            if (!clean.startsWith("https://rzp.io/rzp/")) {
+            val isRazorpayUrl = clean.startsWith("https://rzp.io/") || clean.startsWith("https://razorpay.com/payment-link/")
+            if (!isRazorpayUrl) {
                 return false to "Invalid payment link URL returned by server."
             }
-            if (clean != expected) {
+            if (!allowDynamicRazorpayLink && clean != expected) {
                 return false to "Payment link mismatch for $planId. Blocked for your safety."
             }
             return true to clean
@@ -1009,7 +1014,8 @@ class AccountManager(
             return PaymentLinkIntentResult(false, message = "Server returned mismatched plan ($returnedPlanId). Checkout aborted.")
         }
         val rawUrl = json.optString("payment_link_url", "").trim()
-        val (validUrl, urlOrErr) = validatePaymentLinkResponse(cleanPlanId, rawUrl)
+        val isDynamic = json.optBoolean("dynamic_link", false)
+        val (validUrl, urlOrErr) = validatePaymentLinkResponse(cleanPlanId, rawUrl, allowDynamicRazorpayLink = isDynamic)
         if (!validUrl) {
             return PaymentLinkIntentResult(false, message = urlOrErr)
         }
