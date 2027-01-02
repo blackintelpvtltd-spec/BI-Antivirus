@@ -177,6 +177,16 @@ class RazorpayAdapter:
     def is_configured(self) -> bool:
         return bool(self.key_id and self.key_secret)
 
+    def credential_mode(self) -> str:
+        """Identify whether configured Razorpay credentials are LIVE, TEST, UNKNOWN, or UNCONFIGURED."""
+        if not self.is_configured():
+            return "UNCONFIGURED"
+        if self.key_id.startswith("rzp_live_"):
+            return "LIVE"
+        if self.key_id.startswith("rzp_test_"):
+            return "TEST"
+        return "UNKNOWN"
+
     def create_order(self, amount_paise: int, currency: str, receipt: str, notes: Dict[str, str]) -> Tuple[bool, Dict[str, Any]]:
         if not self.is_configured():
             return False, {"error": "Razorpay credentials (BI_RAZORPAY_KEY_ID / BI_RAZORPAY_KEY_SECRET) are not configured."}
@@ -341,18 +351,22 @@ class SubscriptionPaymentService:
         return os.environ.get("BI_INTERNATIONAL_PAYMENTS_APPROVED", "0").strip() == "1"
 
     def get_payment_gateway_capabilities(self) -> Dict[str, Any]:
+        rzp_mode = self.razorpay.credential_mode()
+        live_enabled = self.is_live_payments_enabled()
         return {
             "primary_gateway": "razorpay",
             "backup_gateway": "cashfree",
             "razorpay_configured": self.razorpay.is_configured(),
+            "razorpay_mode": rzp_mode,
             "webhook_secret_configured": bool(self.razorpay.webhook_secret),
             "cashfree_configured": self.cashfree.is_configured(),
-            "live_payments_enabled": self.is_live_payments_enabled(),
+            "live_payments_enabled": live_enabled,
+            "live_ready": bool(rzp_mode == "LIVE" and self.razorpay.webhook_secret and live_enabled),
             "autopay_enabled": False,
             "international_payments_approved": self.is_international_approved(),
             "supported_methods": list(SUPPORTED_PAYMENT_METHODS),
             "supported_platforms": list(SUPPORTED_PLATFORMS),
-            "status": "PENDING_OWNER_APPROVAL" if not self.is_live_payments_enabled() else "ACTIVE",
+            "status": "PENDING_OWNER_APPROVAL" if not live_enabled else "ACTIVE",
         }
 
     def _log_sub_event(self, conn, user_id: int, email: str, event_type: str, status: str, details: str, now: float) -> None:
@@ -955,6 +969,10 @@ class SubscriptionPaymentService:
         if not self.razorpay.is_configured():
             return False, {
                 "error": "Razorpay API credentials (BI_RAZORPAY_KEY_ID / BI_RAZORPAY_KEY_SECRET) are not configured on backend."
+            }
+        if os.environ.get("BI_PRODUCTION_MODE", "0").strip() == "1" and self.razorpay.credential_mode() != "LIVE":
+            return False, {
+                "error": "Test Mode Razorpay credentials cannot be used for live production payments. Configure LIVE (rzp_live_*) credentials."
             }
         now = now_ts if now_ts is not None else time.time()
         prof = self.accounts.get_profile(session_token, now_ts=now)

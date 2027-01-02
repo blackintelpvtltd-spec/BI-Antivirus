@@ -34,7 +34,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.subs = SubscriptionPaymentService(self.accounts, razorpay=self.rzp)
         self._dyn_counter = 0
         self._dyn_lock = threading.Lock()
-        self._env_patch = patch.dict(os.environ, {"BI_PAYMENTS_LIVE_ENABLED": "1"})
+        self._env_patch = patch.dict(os.environ, {"BI_PAYMENTS_LIVE_ENABLED": "1", "BI_PRODUCTION_MODE": "0"})
         self._env_patch.start()
         self._rzp_patch = patch.object(self.rzp, "create_payment_link", side_effect=self._fake_create_payment_link)
         self._rzp_patch.start()
@@ -205,6 +205,18 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
             ok_dis, res_dis = self.subs.create_payment_link_intent(tok, "premium_monthly", now_ts=now + 30)
             self.assertFalse(ok_dis)
             self.assertIn("disabled", res_dis["error"].lower())
+
+        # Credential mode detection & blocking TEST credentials in production live mode
+        self.assertEqual("TEST", self.rzp.credential_mode())
+        self.assertEqual("LIVE", RazorpayAdapter(key_id="rzp_live_abc", key_secret="sec").credential_mode())
+        self.assertEqual("UNCONFIGURED", RazorpayAdapter(key_id="", key_secret="").credential_mode())
+        caps = self.subs.get_payment_gateway_capabilities()
+        self.assertEqual("TEST", caps["razorpay_mode"])
+        self.assertFalse(caps["live_ready"])
+        with patch.dict(os.environ, {"BI_PRODUCTION_MODE": "1", "BI_PAYMENTS_LIVE_ENABLED": "1"}):
+            ok_prod_test, res_prod_test = self.subs.create_payment_link_intent(tok, "premium_monthly", now_ts=now + 35)
+            self.assertFalse(ok_prod_test)
+            self.assertIn("test mode", res_prod_test["error"].lower())
 
     def test_payment_link_webhook_lifecycle_security_and_trial_abuse(self):
         now = 1_700_000_000.0

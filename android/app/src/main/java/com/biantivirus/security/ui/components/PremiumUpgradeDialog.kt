@@ -33,7 +33,7 @@ data class PlanDisplaySpec(
 
 val APPROVED_PREMIUM_PLANS = listOf(
     PlanDisplaySpec("trial_7d", "7-Day Paid Trial", "7 days", "₹49", "₹1", "7-day full trial"),
-    PlanDisplaySpec("premium_monthly", "Plan A • Monthly", "1 month", "₹149", "₹99", "Monthly access"),
+    PlanDisplaySpec("premium_monthly", "1 Month Plan", "1 month", "₹149", "₹99", "Monthly access"),
     PlanDisplaySpec("premium_3_months", "Plan B • 3 Months", "3 months", "₹399", "₹249", "3-month access"),
     PlanDisplaySpec("premium_6_months", "Plan C • 6 Months", "6 months", "₹799", "₹399", "6-month access")
 )

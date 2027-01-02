@@ -91,12 +91,18 @@ class BfxVfxAndDashboardTest {
         assertEquals(4, APPROVED_PREMIUM_PLANS.size)
         val byId = APPROVED_PREMIUM_PLANS.associateBy { it.id }
         assertEquals("", byId["trial_7d"]?.paymentLinkUrl)
+        assertEquals("7-Day Paid Trial", byId["trial_7d"]?.title)
+        assertEquals("7 days", byId["trial_7d"]?.duration)
         assertEquals("₹1", byId["trial_7d"]?.discountedPrice)
         assertEquals("", byId["premium_monthly"]?.paymentLinkUrl)
+        assertEquals("1 Month Plan", byId["premium_monthly"]?.title)
+        assertEquals("1 month", byId["premium_monthly"]?.duration)
         assertEquals("₹99", byId["premium_monthly"]?.discountedPrice)
         assertEquals("", byId["premium_3_months"]?.paymentLinkUrl)
+        assertEquals("3 months", byId["premium_3_months"]?.duration)
         assertEquals("₹249", byId["premium_3_months"]?.discountedPrice)
         assertEquals("", byId["premium_6_months"]?.paymentLinkUrl)
+        assertEquals("6 months", byId["premium_6_months"]?.duration)
         assertEquals("₹399", byId["premium_6_months"]?.discountedPrice)
     }
 
