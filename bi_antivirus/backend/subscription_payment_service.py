@@ -1199,6 +1199,11 @@ class SubscriptionPaymentService:
                     ).fetchone()
                     if intent_row:
                         break
+            if intent_row:
+                if ref_id and intent_row["receipt_id"] and intent_row["receipt_id"] != ref_id:
+                    return False, {"error": "Payment reference_id mismatch."}
+                if link_candidates and intent_row["payment_link_id"] and intent_row["payment_link_id"] not in link_candidates:
+                    return False, {"error": "Razorpay payment-link ID mismatch."}
             if intent_row and intent_row["plan_id"] in RAZORPAY_PAYMENT_LINK_CATALOG:
                 matched_plan = dict(RAZORPAY_PAYMENT_LINK_CATALOG[intent_row["plan_id"]])
                 matched_plan["payment_link_id"] = intent_row["payment_link_id"] or raw_link_id or short_slug

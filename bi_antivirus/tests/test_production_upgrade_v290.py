@@ -565,6 +565,80 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertEqual("BAD_REQUEST_ERROR", res_err.get("gateway_error_code"))
         self.assertIn("HTTP 400", res_err.get("error", ""))
 
+    def test_all_four_plans_reject_wrong_amount_currency_user_and_reference_id(self):
+        now = 1_700_000_000.0
+        tok_a = self._register_and_login("plan_owner@gmail.com", now=now)
+        tok_b = self._register_and_login("other_buyer@gmail.com", now=now + 1)
+        plans = [
+            ("trial_7d", 100, 7),
+            ("premium_monthly", 9900, 30),
+            ("premium_3_months", 24900, 90),
+            ("premium_6_months", 39900, 180),
+        ]
+        for idx, (pid, amt_paise, days) in enumerate(plans):
+            t = now + 20 + idx * 10
+            ok_i, intent = self.subs.create_payment_link_intent(tok_a, pid, now_ts=t)
+            self.assertTrue(ok_i, intent)
+            self.assertEqual(pid, intent["plan_id"])
+            self.assertEqual(amt_paise, intent["amount_paise"])
+            self.assertEqual("INR", intent["currency"])
+            self.assertEqual(days, intent["duration_days"])
+
+            # 1. Wrong amount
+            wb_amt = json.dumps({
+                "id": f"evt_wamt_{pid}",
+                "event": "payment_link.paid",
+                "payload": {
+                    "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"]}},
+                    "payment": {"entity": {"id": f"pay_wamt_{pid}", "amount": amt_paise + 100, "currency": "INR", "method": "upi"}},
+                },
+            }).encode("utf-8")
+            ok_a, res_a = self.subs.process_razorpay_webhook(wb_amt, _sign_webhook(wb_amt, self.webhook_secret), now_ts=t + 1)
+            self.assertFalse(ok_a)
+            self.assertIn("amount", res_a["error"].lower())
+
+            # 2. Wrong currency
+            wb_cur = json.dumps({
+                "id": f"evt_wcur_{pid}",
+                "event": "payment_link.paid",
+                "payload": {
+                    "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"]}},
+                    "payment": {"entity": {"id": f"pay_wcur_{pid}", "amount": amt_paise, "currency": "USD", "method": "card"}},
+                },
+            }).encode("utf-8")
+            ok_c, res_c = self.subs.process_razorpay_webhook(wb_cur, _sign_webhook(wb_cur, self.webhook_secret), now_ts=t + 2)
+            self.assertFalse(ok_c)
+            self.assertIn("currency", res_c["error"].lower())
+
+            # 3. Wrong user
+            wb_usr = json.dumps({
+                "id": f"evt_wusr_{pid}",
+                "event": "payment_link.paid",
+                "payload": {
+                    "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"], "notes": {"email": "other_buyer@gmail.com"}}},
+                    "payment": {"entity": {"id": f"pay_wusr_{pid}", "amount": amt_paise, "currency": "INR", "method": "upi"}},
+                },
+            }).encode("utf-8")
+            ok_u, res_u = self.subs.process_razorpay_webhook(wb_usr, _sign_webhook(wb_usr, self.webhook_secret), now_ts=t + 3)
+            self.assertFalse(ok_u)
+            self.assertIn("wrong-user", res_u["error"].lower())
+
+            # 4. Wrong reference_id
+            wb_ref = json.dumps({
+                "id": f"evt_wref_{pid}",
+                "event": "payment_link.paid",
+                "payload": {
+                    "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": "BIPL-WRONG-REF-999"}},
+                    "payment": {"entity": {"id": f"pay_wref_{pid}", "amount": amt_paise, "currency": "INR", "method": "upi"}},
+                },
+            }).encode("utf-8")
+            ok_r, res_r = self.subs.process_razorpay_webhook(wb_ref, _sign_webhook(wb_ref, self.webhook_secret), now_ts=t + 4)
+            self.assertFalse(ok_r)
+            self.assertIn("reference_id", res_r["error"].lower())
+
+            # Other user remains FREE throughout
+            self.assertFalse(self.accounts.get_user_entitlements(tok_b, "web_shield", now_ts=t + 5)[1]["allowed"])
+
     def test_support_tickets_isolation_and_admin_auth(self):
         now = 1_700_000_000.0
         tok_a = self._register_and_login("usera@example.com", now=now)
