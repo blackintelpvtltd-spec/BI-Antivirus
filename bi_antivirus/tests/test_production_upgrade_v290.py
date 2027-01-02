@@ -504,6 +504,67 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertGreaterEqual(len(self.subs.admin_list_payments("REFUNDED")), 1)
         self.assertEqual(len(self.subs.admin_list_payments("PENDING")), 0)
 
+    def test_razorpay_adapter_expire_by_buffer_and_http_400_logging(self):
+        import io
+        import urllib.error
+
+        captured_payloads = []
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"id": "plink_buf_1", "short_url": "https://rzp.io/i/buf1"}).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=12):
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _FakeResp()
+
+        adapter = RazorpayAdapter(key_id="rzp_test_buf", key_secret="sec_buf")
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            ok, res = adapter.create_payment_link(
+                amount_paise=100,
+                currency="INR",
+                description="BI Antivirus 7-Day Paid Trial",
+                reference_id="BIPL-1-1700000000-ABC123",
+                customer_email="u@gmail.com",
+                notes={"plan_id": "trial_7d"},
+                expire_by=1_700_000_900,
+            )
+        self.assertTrue(ok, res)
+        self.assertEqual(1_700_000_960, captured_payloads[0]["expire_by"])
+
+        err_body = json.dumps({
+            "error": {
+                "code": "BAD_REQUEST_ERROR",
+                "description": "expire_by should be at least 15 minutes after current time",
+            }
+        }).encode("utf-8")
+        http_err = urllib.error.HTTPError(
+            url="https://api.razorpay.com/v1/payment_links",
+            code=400,
+            msg="Bad Request",
+            hdrs=None,
+            fp=io.BytesIO(err_body),
+        )
+        with patch("urllib.request.urlopen", side_effect=http_err):
+            ok_err, res_err = adapter.create_payment_link(
+                amount_paise=100,
+                currency="INR",
+                description="BI Antivirus 7-Day Paid Trial",
+                reference_id="BIPL-1-1700000000-ERR",
+                customer_email="u@gmail.com",
+                notes={"plan_id": "trial_7d"},
+                expire_by=1_700_000_900,
+            )
+        self.assertFalse(ok_err)
+        self.assertEqual("BAD_REQUEST_ERROR", res_err.get("gateway_error_code"))
+        self.assertIn("HTTP 400", res_err.get("error", ""))
+
     def test_support_tickets_isolation_and_admin_auth(self):
         now = 1_700_000_000.0
         tok_a = self._register_and_login("usera@example.com", now=now)

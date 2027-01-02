@@ -29,7 +29,8 @@ SUPPORTED_GATEWAYS = ("razorpay", "cashfree")
 SUPPORTED_PLATFORMS = ("android", "web", "ios")
 DEFAULT_GRACE_PERIOD_SECONDS = 3 * 86400
 RENEWAL_REMINDER_WINDOW_SECONDS = 7 * 86400
-PAYMENT_LINK_TTL_SECONDS = 15 * 60  # Exact 15-minute Razorpay Payment Link validity
+PAYMENT_LINK_TTL_SECONDS = 15 * 60  # Exact 15-minute intent validity
+RAZORPAY_EXPIRE_BY_CLOCK_BUFFER_SECONDS = 60  # Buffer above Razorpay's strict >=900s expire_by minimum
 
 # Retired single-use static links: preserved only for historical audit rejection, never issued for new purchases.
 RETIRED_STATIC_PAYMENT_LINKS = frozenset({
@@ -237,7 +238,11 @@ class RazorpayAdapter:
         if not self.is_configured():
             return False, {"error": "Razorpay API credentials are not configured."}
         auth_b64 = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode("utf-8")).decode("ascii")
-        resolved_expire_by = int(expire_by) if expire_by is not None else int(time.time()) + PAYMENT_LINK_TTL_SECONDS
+        resolved_expire_by = (
+            int(expire_by) + RAZORPAY_EXPIRE_BY_CLOCK_BUFFER_SECONDS
+            if expire_by is not None
+            else int(time.time()) + PAYMENT_LINK_TTL_SECONDS + RAZORPAY_EXPIRE_BY_CLOCK_BUFFER_SECONDS
+        )
         customer_obj: Dict[str, Any] = {"email": customer_email}
         if customer_name.strip():
             customer_obj["name"] = customer_name.strip()[:80]
@@ -266,8 +271,26 @@ class RazorpayAdapter:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 return True, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            logger.warning("Razorpay payment_link creation HTTP %s", exc.code)
-            return False, {"error": f"Payment gateway rejected payment link (HTTP {exc.code})."}
+            err_code = ""
+            err_desc = ""
+            try:
+                raw_err = exc.read().decode("utf-8", errors="ignore")
+                err_json = json.loads(raw_err).get("error", {}) if raw_err else {}
+                err_code = str(err_json.get("code") or "")[:64]
+                err_desc = str(err_json.get("description") or "")[:180]
+            except Exception:
+                pass
+            logger.warning(
+                "Razorpay payment_link creation HTTP %s code=%s desc=%s",
+                exc.code,
+                err_code or "UNKNOWN",
+                err_desc or "none",
+            )
+            msg = f"Payment gateway rejected payment link (HTTP {exc.code}"
+            if err_code:
+                msg += f": {err_code}"
+            msg += ")."
+            return False, {"error": msg, "gateway_error_code": err_code}
         except Exception as exc:
             logger.warning("Razorpay payment_link creation failed: %s", type(exc).__name__)
             return False, {"error": "Payment gateway temporarily unavailable."}
