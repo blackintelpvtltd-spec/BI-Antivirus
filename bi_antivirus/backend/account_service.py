@@ -246,7 +246,7 @@ class SubscriptionPlan:
 class AccountDatabase:
     """SQLite persistence for accounts, hashed OTPs, sessions, subscriptions, audit log, and rate limits."""
 
-    SCHEMA_VERSION = 9
+    SCHEMA_VERSION = 10
 
     def __init__(self, db_path: Path, database_url: Optional[str] = None):
         self.db_path = Path(db_path)
@@ -533,6 +533,21 @@ class AccountDatabase:
                     conn.execute("ALTER TABLE payments ADD COLUMN activated_at REAL NOT NULL DEFAULT 0")
                 if "expires_at" not in pay_cols:
                     conn.execute("ALTER TABLE payments ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+                conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (9,))
+            if current < 10:
+                # Non-destructive v9 -> v10 migration: 15-minute link expiry, Razorpay order ID, refund audit & indexes
+                pay_cols = {r["name"] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}
+                if "link_expires_at" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN link_expires_at REAL NOT NULL DEFAULT 0")
+                if "razorpay_order_id" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN razorpay_order_id TEXT NOT NULL DEFAULT ''")
+                if "refund_status" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN refund_status TEXT NOT NULL DEFAULT 'NONE'")
+                if "refunded_at" not in pay_cols:
+                    conn.execute("ALTER TABLE payments ADD COLUMN refunded_at REAL NOT NULL DEFAULT 0")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_user_status ON payments(user_id, status)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_link_id ON payments(payment_link_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_receipt_id ON payments(receipt_id)")
                 conn.execute("INSERT OR REPLACE INTO schema_meta(version) VALUES (?)", (self.SCHEMA_VERSION,))
             conn.commit()
 

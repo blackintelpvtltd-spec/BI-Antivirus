@@ -90,30 +90,33 @@ class BfxVfxAndDashboardTest {
         assertEquals(Color(0xFFD4AF37), palette.accentPrimary)
         assertEquals(4, APPROVED_PREMIUM_PLANS.size)
         val byId = APPROVED_PREMIUM_PLANS.associateBy { it.id }
-        assertEquals("https://rzp.io/rzp/aAOKXgPb", byId["trial_7d"]?.paymentLinkUrl)
+        assertEquals("", byId["trial_7d"]?.paymentLinkUrl)
         assertEquals("₹1", byId["trial_7d"]?.discountedPrice)
-        assertEquals("https://rzp.io/rzp/YLdek4E", byId["premium_monthly"]?.paymentLinkUrl)
+        assertEquals("", byId["premium_monthly"]?.paymentLinkUrl)
         assertEquals("₹99", byId["premium_monthly"]?.discountedPrice)
-        assertEquals("https://rzp.io/rzp/M3uHlvi", byId["premium_3_months"]?.paymentLinkUrl)
+        assertEquals("", byId["premium_3_months"]?.paymentLinkUrl)
         assertEquals("₹249", byId["premium_3_months"]?.discountedPrice)
-        assertEquals("https://rzp.io/rzp/hHD7XNK", byId["premium_6_months"]?.paymentLinkUrl)
+        assertEquals("", byId["premium_6_months"]?.paymentLinkUrl)
         assertEquals("₹399", byId["premium_6_months"]?.discountedPrice)
     }
 
     @Test
-    fun `payment link validation rejects empty invalid and cross-plan urls`() {
-        AccountManager.CANONICAL_PAYMENT_LINKS.forEach { (planId, expectedUrl) ->
-            val (ok, res) = AccountManager.validatePaymentLinkResponse(planId, expectedUrl)
+    fun `payment link validation rejects static empty invalid and untrusted urls`() {
+        AccountManager.VALID_PLAN_IDS.forEach { planId ->
+            val dynUrl = "https://rzp.io/i/dyn_$planId"
+            val (ok, res) = AccountManager.validatePaymentLinkResponse(planId, dynUrl)
             assertTrue(ok)
-            assertEquals(expectedUrl, res)
+            assertEquals(dynUrl, res)
         }
         assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "").first)
-        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "http://rzp.io/rzp/aAOKXgPb").first)
-        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "https://rzp.io/rzp/YLdek4E").first)
-        assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://rzp.io/rzp/hHD7XNK").first)
-        assertFalse(AccountManager.validatePaymentLinkResponse("unknown_plan", "https://rzp.io/rzp/aAOKXgPb").first)
-        assertTrue(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://rzp.io/i/dyn123", allowDynamicRazorpayLink = true).first)
-        assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://evil.example/pay", allowDynamicRazorpayLink = true).first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "http://rzp.io/i/dyn123").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("trial_7d", "https://rzp.io/rzp/aAOKXgPb").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://rzp.io/rzp/YLdek4E").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("premium_3_months", "https://rzp.io/rzp/M3uHlvi").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("premium_6_months", "https://rzp.io/rzp/hHD7XNK").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("unknown_plan", "https://rzp.io/i/dyn123").first)
+        assertTrue(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://razorpay.com/payment-link/plink_dyn123").first)
+        assertFalse(AccountManager.validatePaymentLinkResponse("premium_monthly", "https://evil.example/pay").first)
     }
 
     @Test
@@ -151,10 +154,10 @@ class BfxVfxAndDashboardTest {
                         requestLine.contains("/api/v1/payments/links") ->
                             200 to """
                                 {"links":[
-                                  {"plan_id":"trial_7d","name":"Trial","price_display":"₹1","amount_paise":100,"duration_days":7,"payment_link_id":"aAOKXgPb","payment_link_url":"https://rzp.io/rzp/aAOKXgPb","is_trial":true},
-                                  {"plan_id":"premium_monthly","name":"Monthly","price_display":"₹99","amount_paise":9900,"duration_days":30,"payment_link_id":"YLdek4E","payment_link_url":"https://rzp.io/rzp/YLdek4E","is_trial":false},
-                                  {"plan_id":"premium_3_months","name":"3M","price_display":"₹249","amount_paise":24900,"duration_days":90,"payment_link_id":"M3uHlvi","payment_link_url":"https://rzp.io/rzp/M3uHlvi","is_trial":false},
-                                  {"plan_id":"premium_6_months","name":"6M","price_display":"₹399","amount_paise":39900,"duration_days":180,"payment_link_id":"hHD7XNK","payment_link_url":"https://rzp.io/rzp/hHD7XNK","is_trial":false}
+                                  {"plan_id":"trial_7d","name":"Trial","price_display":"₹1","amount_paise":100,"duration_days":7,"dynamic_only":true,"is_trial":true},
+                                  {"plan_id":"premium_monthly","name":"Monthly","price_display":"₹99","amount_paise":9900,"duration_days":30,"dynamic_only":true,"is_trial":false},
+                                  {"plan_id":"premium_3_months","name":"3M","price_display":"₹249","amount_paise":24900,"duration_days":90,"dynamic_only":true,"is_trial":false},
+                                  {"plan_id":"premium_6_months","name":"6M","price_display":"₹399","amount_paise":39900,"duration_days":180,"dynamic_only":true,"is_trial":false}
                                 ]}
                             """.trimIndent()
                         else -> nextStatus to nextBody
@@ -180,17 +183,18 @@ class BfxVfxAndDashboardTest {
             assertTrue(catOk)
             assertEquals(4, cat.size)
 
-            AccountManager.CANONICAL_PAYMENT_LINKS.forEach { (pid, expectedUrl) ->
+            AccountManager.VALID_PLAN_IDS.forEach { pid ->
+                val expectedUrl = "https://rzp.io/i/dyn_$pid"
                 nextStatus = 200
-                nextBody = """{"plan_id":"$pid","payment_link_url":"$expectedUrl","reference_id":"REF-$pid"}"""
+                nextBody = """{"plan_id":"$pid","payment_link_id":"plink_$pid","payment_link_url":"$expectedUrl","dynamic_link":true,"reference_id":"REF-$pid","expires_at":1700000900.0}"""
                 val res = mgr.createPaymentLinkIntent(pid)
                 assertTrue("Expected success for $pid: ${res.message}", res.success)
                 assertEquals(expectedUrl, res.paymentLinkUrl)
             }
 
-            // Cross-plan wrong URL must be blocked
+            // Retired static URL returned by server must be blocked
             nextStatus = 200
-            nextBody = """{"plan_id":"premium_monthly","payment_link_url":"https://rzp.io/rzp/hHD7XNK","reference_id":"REF-BAD"}"""
+            nextBody = """{"plan_id":"premium_monthly","payment_link_url":"https://rzp.io/rzp/YLdek4E","dynamic_link":true,"reference_id":"REF-BAD"}"""
             assertFalse(mgr.createPaymentLinkIntent("premium_monthly").success)
 
             // Empty JSON response must be blocked
@@ -323,7 +327,7 @@ class BfxVfxAndDashboardTest {
                         requestLine.contains("/api/v1/auth/login") ->
                             """{"session_token":"tok_prem_1","user":{"email":"prem@gmail.com","email_verified":true},"subscription":{"tier":"FREE"}}"""
                         requestLine.contains("/api/v1/payments/link/intent") ->
-                            """{"plan_id":"premium_monthly","payment_link_url":"https://rzp.io/rzp/YLdek4E","reference_id":"BIPL-99"}"""
+                            """{"plan_id":"premium_monthly","payment_link_id":"plink_dyn_99","payment_link_url":"https://rzp.io/i/dyn99","dynamic_link":true,"reference_id":"BIPL-99","expires_at":1700000900.0}"""
                         requestLine.contains("/api/v1/payments/reconcile") || requestLine.contains("/api/v1/payments/status") ->
                             if (!reconciledPaid) {
                                 """{"payment_status":"PENDING","plan_id":"premium_monthly","plan_name":"BI Antivirus Premium (Monthly)","amount_paise":9900,"currency":"INR","duration_days":30,"subscription_status":"FREE","tier":"FREE"}"""

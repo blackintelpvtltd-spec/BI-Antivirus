@@ -72,13 +72,14 @@ fun LicenseScreen(
     var activePaymentPlanId by remember { mutableStateOf<String?>(null) }
     var isVerifyingPayment by remember { mutableStateOf(false) }
     var pendingRef by rememberSaveable { mutableStateOf(acctMgr.getPendingPaymentRef()) }
+    var retryPlanId by rememberSaveable { mutableStateOf(acctMgr.getPendingPaymentPlan()) }
     var paidSuccessResult by remember { mutableStateOf<PaymentStatusResult?>(null) }
 
     suspend fun verifyAndRefreshEntitlements(refId: String, poll: Boolean) {
         if (isGuest || isVerifyingPayment) return
         isVerifyingPayment = true
         paymentBannerIsError = false
-        statusMessage = "Verifying payment with BI Antivirus server..."
+        statusMessage = "Payment Verification in Progress..."
         try {
             val maxAttempts = if (poll) 6 else 1
             var lastRes: PaymentStatusResult? = null
@@ -92,16 +93,26 @@ fun LicenseScreen(
                     val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
                     if (h.success) history = h.items
                     pendingRef = ""
+                    retryPlanId = ""
                     paidSuccessResult = res
                     paymentBannerIsError = false
-                    statusMessage = "Payment Successful! ${res.planName} is now ACTIVE."
+                    val amtText = if (res.amountPaise > 0) " (₹${res.amountPaise / 100})" else ""
+                    val gmailText = if (res.email.isNotBlank()) " for ${res.email}" else ""
+                    statusMessage = "Payment Verified! ${res.planName}$amtText is now ACTIVE$gmailText."
                     onEntitlementsUpdated()
                     return
                 }
                 if (res.success && res.paymentStatus in listOf("FAILED", "CANCELLED", "EXPIRED", "REFUNDED")) {
                     pendingRef = ""
+                    if (res.planId.isNotBlank() && res.planId != "free_standard") {
+                        retryPlanId = res.planId
+                    }
                     paymentBannerIsError = true
-                    statusMessage = "Payment ${res.paymentStatus.lowercase()}. Premium was not activated."
+                    statusMessage = if (res.paymentStatus == "EXPIRED") {
+                        "Payment link expired (15-min limit). Tap Pay Again to generate a fresh Razorpay link."
+                    } else {
+                        "Payment ${res.paymentStatus.lowercase()}. Premium was not activated."
+                    }
                     val h = withContext(Dispatchers.IO) { acctMgr.fetchPaymentHistory() }
                     if (h.success) history = h.items
                     return
@@ -113,13 +124,13 @@ fun LicenseScreen(
             if (h.success) history = h.items
             paymentBannerIsError = false
             statusMessage = lastRes?.message?.takeIf { it.isNotBlank() }
-                ?: "Payment is still PENDING confirmation. Tap Retry Verification once Razorpay confirms."
+                ?: "Payment Verification in Progress — still PENDING. Tap Retry Verification once Razorpay confirms."
         } finally {
             isVerifyingPayment = false
         }
     }
 
-    fun launchPlanPayment(planId: String) {
+    fun launchPlanPayment(planId: String, forceNew: Boolean = false) {
         if (isGuest) {
             onRequireAuthClick()
             return
@@ -128,10 +139,11 @@ fun LicenseScreen(
         scope.launch {
             activePaymentPlanId = planId
             paymentBannerIsError = false
-            statusMessage = "Preparing secure Razorpay payment link..."
+            retryPlanId = ""
+            statusMessage = "Generating fresh 15-minute Razorpay payment link..."
             try {
                 val intentRes = withContext(Dispatchers.IO) {
-                    acctMgr.createPaymentLinkIntent(planId)
+                    acctMgr.createPaymentLinkIntent(planId, forceNew = forceNew)
                 }
                 if (intentRes.success && intentRes.paymentLinkUrl.isNotBlank()) {
                     pendingRef = intentRes.referenceId
@@ -573,7 +585,20 @@ fun LicenseScreen(
 
                     statusMessage?.let { msg ->
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text(msg, color = GoldAccent, fontSize = 11.sp)
+                        Text(
+                            text = msg,
+                            color = if (paymentBannerIsError) StatusThreat else GoldAccent,
+                            fontSize = 11.sp
+                        )
+                        if (paymentBannerIsError && retryPlanId.isNotBlank() && !isGuest) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = { launchPlanPayment(retryPlanId, forceNew = true) },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Pay Again (Fresh Link)", color = GoldAccent, fontSize = 11.sp)
+                            }
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))

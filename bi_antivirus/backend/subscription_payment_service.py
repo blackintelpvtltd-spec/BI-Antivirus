@@ -29,6 +29,19 @@ SUPPORTED_GATEWAYS = ("razorpay", "cashfree")
 SUPPORTED_PLATFORMS = ("android", "web", "ios")
 DEFAULT_GRACE_PERIOD_SECONDS = 3 * 86400
 RENEWAL_REMINDER_WINDOW_SECONDS = 7 * 86400
+PAYMENT_LINK_TTL_SECONDS = 15 * 60  # Exact 15-minute Razorpay Payment Link validity
+
+# Retired single-use static links: preserved only for historical audit rejection, never issued for new purchases.
+RETIRED_STATIC_PAYMENT_LINKS = frozenset({
+    "aAOKXgPb",
+    "YLdek4E",
+    "M3uHlvi",
+    "hHD7XNK",
+    "plink_UIekMu2a6rxwCX",
+    "plink_UIdLCR9EjgYfZC",
+    "plink_UIeljr5sSUUu13",
+    "plink_UIemRherh4XV6H",
+})
 
 RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
     "trial_7d": {
@@ -40,9 +53,6 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "currency": "INR",
         "duration_days": 7,
         "billing_period": "7_DAYS_TRIAL",
-        "payment_link_id": "aAOKXgPb",
-        "razorpay_plink_id": "plink_UIekMu2a6rxwCX",
-        "payment_link_url": "https://rzp.io/rzp/aAOKXgPb",
         "is_trial": True,
     },
     "premium_monthly": {
@@ -54,9 +64,6 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "currency": "INR",
         "duration_days": 30,
         "billing_period": "MONTHLY",
-        "payment_link_id": "YLdek4E",
-        "razorpay_plink_id": "plink_UIdLCR9EjgYfZC",
-        "payment_link_url": "https://rzp.io/rzp/YLdek4E",
         "is_trial": False,
     },
     "premium_3_months": {
@@ -68,9 +75,6 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "currency": "INR",
         "duration_days": 90,
         "billing_period": "3_MONTHS",
-        "payment_link_id": "M3uHlvi",
-        "razorpay_plink_id": "plink_UIeljr5sSUUu13",
-        "payment_link_url": "https://rzp.io/rzp/M3uHlvi",
         "is_trial": False,
     },
     "premium_6_months": {
@@ -82,9 +86,6 @@ RAZORPAY_PAYMENT_LINK_CATALOG: Dict[str, Dict[str, Any]] = {
         "currency": "INR",
         "duration_days": 180,
         "billing_period": "6_MONTHS",
-        "payment_link_id": "hHD7XNK",
-        "razorpay_plink_id": "plink_UIemRherh4XV6H",
-        "payment_link_url": "https://rzp.io/rzp/hHD7XNK",
         "is_trial": False,
     },
 }
@@ -219,18 +220,25 @@ class RazorpayAdapter:
         reference_id: str,
         customer_email: str,
         notes: Dict[str, str],
+        expire_by: Optional[int] = None,
+        customer_name: str = "",
     ) -> Tuple[bool, Dict[str, Any]]:
-        """Create a fresh per-user Razorpay Payment Link via POST /v1/payment_links."""
+        """Create a fresh per-user Razorpay Payment Link via POST /v1/payment_links with 15-minute expiry."""
         if not self.is_configured():
             return False, {"error": "Razorpay API credentials are not configured."}
         auth_b64 = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode("utf-8")).decode("ascii")
+        resolved_expire_by = int(expire_by) if expire_by is not None else int(time.time()) + PAYMENT_LINK_TTL_SECONDS
+        customer_obj: Dict[str, Any] = {"email": customer_email}
+        if customer_name.strip():
+            customer_obj["name"] = customer_name.strip()[:80]
         payload = json.dumps(
             {
                 "amount": int(amount_paise),
                 "currency": currency,
                 "description": description[:120],
                 "reference_id": reference_id[:40],
-                "customer": {"email": customer_email},
+                "expire_by": resolved_expire_by,
+                "customer": customer_obj,
                 "notify": {"email": False, "sms": False},
                 "notes": notes,
             }
@@ -253,6 +261,42 @@ class RazorpayAdapter:
         except Exception as exc:
             logger.warning("Razorpay payment_link creation failed: %s", type(exc).__name__)
             return False, {"error": "Payment gateway temporarily unavailable."}
+
+    def fetch_payment_link(self, payment_link_id: str) -> Tuple[bool, Dict[str, Any]]:
+        """Query Razorpay server-side for the authoritative status of a dynamic Payment Link."""
+        if not self.is_configured() or not payment_link_id.strip():
+            return False, {"error": "Razorpay API credentials or payment_link_id missing."}
+        auth_b64 = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode("utf-8")).decode("ascii")
+        req = urllib.request.Request(
+            f"https://api.razorpay.com/v1/payment_links/{payment_link_id.strip()}",
+            headers={"Authorization": f"Basic {auth_b64}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return True, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            logger.warning("Razorpay payment_link fetch HTTP %s", exc.code)
+            return False, {"error": f"Payment link lookup failed (HTTP {exc.code})."}
+        except Exception as exc:
+            logger.warning("Razorpay payment_link fetch failed: %s", type(exc).__name__)
+            return False, {"error": "Payment gateway temporarily unavailable."}
+
+    def verify_credentials_safe(self) -> Tuple[bool, Dict[str, Any]]:
+        """Safe non-payment API check to verify Razorpay key_id/key_secret authentication."""
+        if not self.is_configured():
+            return False, {"configured": False, "authenticated": False}
+        auth_b64 = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode("utf-8")).decode("ascii")
+        req = urllib.request.Request(
+            "https://api.razorpay.com/v1/payment_links?count=1",
+            headers={"Authorization": f"Basic {auth_b64}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status == 200, {"configured": True, "authenticated": resp.status == 200}
+        except Exception as exc:
+            return False, {"configured": True, "authenticated": False, "error": type(exc).__name__}
 
     def verify_checkout_signature(self, order_id: str, payment_id: str, signature: str) -> bool:
         if not self.key_secret or not order_id or not payment_id or not signature:
@@ -876,15 +920,42 @@ class SubscriptionPaymentService:
 
     @staticmethod
     def get_payment_link_catalog() -> List[Dict[str, Any]]:
-        return [dict(v) for v in RAZORPAY_PAYMENT_LINK_CATALOG.values()]
+        return [
+            {
+                "plan_id": v["plan_id"],
+                "name": v["name"],
+                "tier": v["tier"],
+                "amount_paise": v["amount_paise"],
+                "price_display": v["price_display"],
+                "currency": v["currency"],
+                "duration_days": v["duration_days"],
+                "billing_period": v["billing_period"],
+                "is_trial": v["is_trial"],
+                "dynamic_only": True,
+                "ttl_seconds": PAYMENT_LINK_TTL_SECONDS,
+            }
+            for v in RAZORPAY_PAYMENT_LINK_CATALOG.values()
+        ]
 
     def create_payment_link_intent(
         self,
         session_token: str,
         plan_id: str,
+        force_new: bool = False,
+        idempotency_key: str = "",
         now_ts: Optional[float] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
-        """Record a PENDING Razorpay Payment Link intent for an authenticated user (never grants Premium)."""
+        """Create a fresh per-user dynamic Razorpay Payment Link (15-min expiry, no static fallback)."""
+        if not self.is_live_payments_enabled():
+            return False, {
+                "error": "Payments are currently disabled pending owner approval (BI_PAYMENTS_LIVE_ENABLED=0).",
+                "payments_enabled": False,
+                "autopay_enabled": False,
+            }
+        if not self.razorpay.is_configured():
+            return False, {
+                "error": "Razorpay API credentials (BI_RAZORPAY_KEY_ID / BI_RAZORPAY_KEY_SECRET) are not configured on backend."
+            }
         now = now_ts if now_ts is not None else time.time()
         prof = self.accounts.get_profile(session_token, now_ts=now)
         if not prof:
@@ -894,7 +965,7 @@ class SubscriptionPaymentService:
             return False, {"error": "Unknown subscription plan selected."}
 
         with self.db._lock, self.db._connect() as conn:
-            user = conn.execute("SELECT id, email FROM users WHERE email = ?", (prof["email"],)).fetchone()
+            user = conn.execute("SELECT id, email, display_name FROM users WHERE email = ?", (prof["email"],)).fetchone()
             if not user:
                 return False, {"error": "User account not found."}
             if plan.get("is_trial"):
@@ -905,42 +976,104 @@ class SubscriptionPaymentService:
                 if prior_trial:
                     return False, {"error": "The ₹1 7-day trial can only be used once per account."}
 
+            # Expire any stale PENDING intents whose 15-minute window has elapsed
+            conn.execute(
+                """
+                UPDATE payments
+                SET status = 'EXPIRED', reconciliation_status = 'EXPIRED', updated_at = ?
+                WHERE user_id = ? AND status = 'PENDING' AND link_expires_at > 0 AND link_expires_at <= ?
+                """,
+                (now, user["id"], now),
+            )
+
+            # Prevent accidental duplicate active intents when double-tapped with same idempotency_key or <2s
+            if not force_new:
+                active_row = conn.execute(
+                    """
+                    SELECT * FROM payments
+                    WHERE user_id = ? AND plan_id = ? AND status = 'PENDING'
+                      AND (link_expires_at = 0 OR link_expires_at > ?)
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (user["id"], plan["plan_id"], now),
+                ).fetchone()
+                if active_row and active_row["payment_link_id"] and (
+                    (idempotency_key and active_row["receipt_id"] == idempotency_key)
+                    or abs(now - float(active_row["created_at"] or 0.0)) < 2.0
+                ):
+                    conn.commit()
+                    existing_url = f"https://rzp.io/i/{active_row['payment_link_id']}"
+                    return True, {
+                        "payment_intent_id": active_row["order_id"],
+                        "order_id": active_row["order_id"],
+                        "reference_id": active_row["receipt_id"],
+                        "payment_link_id": active_row["payment_link_id"],
+                        "payment_link_url": existing_url,
+                        "dynamic_link": True,
+                        "deduplicated": True,
+                        "expires_at": float(active_row["link_expires_at"] or (now + PAYMENT_LINK_TTL_SECONDS)),
+                        "ttl_seconds": PAYMENT_LINK_TTL_SECONDS,
+                        "plan_id": plan["plan_id"],
+                        "name": plan["name"],
+                        "price_display": plan["price_display"],
+                        "amount_paise": plan["amount_paise"],
+                        "currency": plan["currency"],
+                        "duration_days": plan["duration_days"],
+                        "status": "PENDING",
+                        "message": "Active Razorpay payment link ready. Expires in 15 minutes.",
+                    }
+            else:
+                conn.execute(
+                    """
+                    UPDATE payments SET status = 'SUPERSEDED', reconciliation_status = 'SUPERSEDED', updated_at = ?
+                    WHERE user_id = ? AND plan_id = ? AND status = 'PENDING'
+                    """,
+                    (now, user["id"], plan["plan_id"]),
+                )
+
             ref_id = f"BIPL-{user['id']}-{int(now)}-{secrets.token_hex(3).upper()}"
             order_id = f"pl_intent_{secrets.token_hex(6)}"
-            link_id = plan["payment_link_id"]
-            link_url = plan["payment_link_url"]
-            is_dynamic = False
+            expire_by = int(now) + PAYMENT_LINK_TTL_SECONDS
 
-            # When Razorpay API keys are configured, generate a fresh per-user Payment Link so it is never pre-consumed
-            if self.razorpay.is_configured():
-                ok_dyn, dyn = self.razorpay.create_payment_link(
-                    amount_paise=int(plan["amount_paise"]),
-                    currency=plan["currency"],
-                    description=plan["name"],
-                    reference_id=ref_id,
-                    customer_email=user["email"],
-                    notes={
-                        "user_id": str(user["id"]),
-                        "email": user["email"],
-                        "plan_id": plan["plan_id"],
-                        "reference_id": ref_id,
-                    },
-                )
-                if ok_dyn and dyn.get("short_url") and dyn.get("id"):
-                    link_id = str(dyn["id"]).strip()
-                    link_url = str(dyn["short_url"]).strip()
-                    is_dynamic = True
+            ok_dyn, dyn = self.razorpay.create_payment_link(
+                amount_paise=int(plan["amount_paise"]),
+                currency=plan["currency"],
+                description=f"{plan['name']} ({user['email']})",
+                reference_id=ref_id,
+                customer_email=user["email"],
+                customer_name=str(user["display_name"] or ""),
+                expire_by=expire_by,
+                notes={
+                    "user_id": str(user["id"]),
+                    "email": user["email"],
+                    "plan_id": plan["plan_id"],
+                    "reference_id": ref_id,
+                    "payment_intent_id": order_id,
+                },
+            )
+            if not ok_dyn or not dyn.get("short_url") or not dyn.get("id"):
+                conn.rollback()
+                return False, {"error": dyn.get("error", "Unable to generate dynamic Razorpay payment link.")}
+
+            link_id = str(dyn["id"]).strip()
+            link_url = str(dyn["short_url"]).strip()
+            rzp_order_id = str(dyn.get("order_id") or "").strip()
+            if link_id in RETIRED_STATIC_PAYMENT_LINKS or any(r in link_url for r in RETIRED_STATIC_PAYMENT_LINKS):
+                conn.rollback()
+                return False, {"error": "Gateway returned a retired static link; dynamic link required."}
 
             conn.execute(
                 """
                 INSERT INTO payments(
-                    order_id, payment_id, user_id, email, plan_id, duration_days, amount_paise, currency,
-                    method, status, receipt_id, payment_link_id, gateway, reconciliation_status, created_at, updated_at
+                    order_id, payment_id, razorpay_order_id, user_id, email, plan_id, duration_days,
+                    amount_paise, currency, method, status, receipt_id, payment_link_id, gateway,
+                    reconciliation_status, link_expires_at, created_at, updated_at
                 )
-                VALUES (?, '', ?, ?, ?, ?, ?, ?, 'payment_link', 'PENDING', ?, ?, 'razorpay', 'PENDING', ?, ?)
+                VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, 'payment_link', 'PENDING', ?, ?, 'razorpay', 'PENDING', ?, ?, ?)
                 """,
                 (
                     order_id,
+                    rzp_order_id,
                     user["id"],
                     user["email"],
                     plan["plan_id"],
@@ -949,6 +1082,7 @@ class SubscriptionPaymentService:
                     plan["currency"],
                     ref_id,
                     link_id,
+                    float(expire_by),
                     now,
                     now,
                 ),
@@ -959,11 +1093,12 @@ class SubscriptionPaymentService:
                 user["email"],
                 "PAYMENT_LINK_INTENT",
                 "PENDING",
-                f"plan={plan['plan_id']} link={link_id} dynamic={is_dynamic} ref={ref_id}",
+                f"plan={plan['plan_id']} link={link_id} dynamic=True expire_by={expire_by} ref={ref_id}",
                 now,
             )
             conn.commit()
         return True, {
+            "payment_intent_id": order_id,
             "plan_id": plan["plan_id"],
             "name": plan["name"],
             "price_display": plan["price_display"],
@@ -972,11 +1107,13 @@ class SubscriptionPaymentService:
             "duration_days": plan["duration_days"],
             "payment_link_id": link_id,
             "payment_link_url": link_url,
-            "dynamic_link": is_dynamic,
+            "dynamic_link": True,
             "reference_id": ref_id,
             "order_id": order_id,
+            "expires_at": float(expire_by),
+            "ttl_seconds": PAYMENT_LINK_TTL_SECONDS,
             "status": "PENDING",
-            "message": "Payment link ready. Premium activates automatically only after Razorpay webhook verification.",
+            "message": "Dynamic payment link ready (valid 15 minutes). Premium activates only after Razorpay verification.",
         }
 
     def _resolve_payment_link_webhook(
@@ -998,34 +1135,6 @@ class SubscriptionPaymentService:
         short_slug = short_url.rsplit("/", 1)[-1] if short_url else ""
         link_candidates = {x for x in (raw_link_id, short_slug) if x}
 
-        matched_plan = None
-        for plan in RAZORPAY_PAYMENT_LINK_CATALOG.values():
-            if plan["payment_link_id"] in link_candidates or plan.get("razorpay_plink_id", "") in link_candidates:
-                matched_plan = plan
-                break
-        if not matched_plan and link_candidates:
-            with self.db._lock, self.db._connect() as conn:
-                for cand in link_candidates:
-                    dyn_row = conn.execute(
-                        "SELECT plan_id FROM payments WHERE payment_link_id = ? ORDER BY id DESC LIMIT 1",
-                        (cand,),
-                    ).fetchone()
-                    if dyn_row and dyn_row["plan_id"] in RAZORPAY_PAYMENT_LINK_CATALOG:
-                        matched_plan = dict(RAZORPAY_PAYMENT_LINK_CATALOG[dyn_row["plan_id"]])
-                        matched_plan["payment_link_id"] = cand
-                        break
-        if not matched_plan:
-            return False, {"error": "Unrecognized Razorpay payment-link ID."}
-
-        payment_id = str(pay_entity.get("id") or pl_entity.get("payment_id") or "").strip()
-        method = str(pay_entity.get("method") or "payment_link").strip().lower()
-        amt_raw = pay_entity.get("amount") if pay_entity.get("amount") is not None else pl_entity.get("amount_paid", pl_entity.get("amount"))
-        cur_raw = str(pay_entity.get("currency") or pl_entity.get("currency") or "INR").strip().upper()
-        if amt_raw is None or int(amt_raw) != int(matched_plan["amount_paise"]):
-            return False, {"error": "Payment amount mismatch."}
-        if cur_raw != matched_plan["currency"]:
-            return False, {"error": "Payment currency mismatch."}
-
         notes = dict(pl_entity.get("notes") or {})
         notes.update(dict(pay_entity.get("notes") or {}))
         ref_id = str(pl_entity.get("reference_id") or notes.get("reference_id") or "").strip()
@@ -1033,10 +1142,46 @@ class SubscriptionPaymentService:
         note_email = str(notes.get("email") or "").strip().lower()
         cust_email = str((pl_entity.get("customer") or {}).get("email") or pay_entity.get("email") or "").strip().lower()
 
+        if any(cand in RETIRED_STATIC_PAYMENT_LINKS for cand in link_candidates):
+            return False, {"error": "Retired static Razorpay payment-link ID is not accepted for new activations."}
+
+        matched_plan = None
+        intent_row = None
         with self.db._lock, self.db._connect() as conn:
-            intent_row = None
             if ref_id:
                 intent_row = conn.execute("SELECT * FROM payments WHERE receipt_id = ?", (ref_id,)).fetchone()
+            if not intent_row and link_candidates:
+                for cand in link_candidates:
+                    intent_row = conn.execute(
+                        "SELECT * FROM payments WHERE payment_link_id = ? ORDER BY id DESC LIMIT 1",
+                        (cand,),
+                    ).fetchone()
+                    if intent_row:
+                        break
+            if intent_row and intent_row["plan_id"] in RAZORPAY_PAYMENT_LINK_CATALOG:
+                matched_plan = dict(RAZORPAY_PAYMENT_LINK_CATALOG[intent_row["plan_id"]])
+                matched_plan["payment_link_id"] = intent_row["payment_link_id"] or raw_link_id or short_slug
+            elif str(notes.get("plan_id") or "") in RAZORPAY_PAYMENT_LINK_CATALOG and raw_link_id:
+                matched_plan = dict(RAZORPAY_PAYMENT_LINK_CATALOG[str(notes["plan_id"])])
+                matched_plan["payment_link_id"] = raw_link_id
+
+            if not matched_plan:
+                return False, {"error": "Unrecognized Razorpay payment-link ID."}
+
+            payment_id = str(pay_entity.get("id") or pl_entity.get("payment_id") or "").strip()
+            method = str(pay_entity.get("method") or "payment_link").strip().lower()
+            amt_raw = pay_entity.get("amount") if pay_entity.get("amount") is not None else pl_entity.get("amount_paid", pl_entity.get("amount"))
+            cur_raw = str(pay_entity.get("currency") or pl_entity.get("currency") or "INR").strip().upper()
+
+            if event_type in ("payment_link.paid", "payment.captured"):
+                if amt_raw is None or int(amt_raw) != int(matched_plan["amount_paise"]):
+                    return False, {"error": "Payment amount mismatch."}
+                if cur_raw != matched_plan["currency"]:
+                    return False, {"error": "Payment currency mismatch."}
+                pay_status = str(pay_entity.get("status") or "").strip().lower()
+                if pay_status and pay_status != "captured":
+                    return False, {"error": f"Payment is not captured (status={pay_status})."}
+
             target_user = None
             if intent_row:
                 target_user = conn.execute("SELECT id, email FROM users WHERE id = ?", (intent_row["user_id"],)).fetchone()
@@ -1052,38 +1197,36 @@ class SubscriptionPaymentService:
                 target_user = conn.execute("SELECT id, email FROM users WHERE email = ?", (note_email,)).fetchone()
             elif cust_email:
                 target_user = conn.execute("SELECT id, email FROM users WHERE email = ?", (cust_email,)).fetchone()
-            else:
-                # Unambiguous recent PENDING intent fallback for static Razorpay Payment Links when UPI omits email
-                recent_intents = conn.execute(
-                    """
-                    SELECT * FROM payments
-                    WHERE payment_link_id = ? AND amount_paise = ? AND status = 'PENDING' AND created_at >= ?
-                    ORDER BY id DESC
-                    """,
-                    (matched_plan["payment_link_id"], int(amt_raw), now - 1800),
-                ).fetchall()
-                if len(recent_intents) == 1:
-                    intent_row = recent_intents[0]
-                    target_user = conn.execute("SELECT id, email FROM users WHERE id = ?", (intent_row["user_id"],)).fetchone()
 
             if not target_user:
                 return False, {"error": "Unable to associate payment with a registered user."}
+
+            if event_type == "payment.failed":
+                err_reason = str(pay_entity.get("error_description") or pay_entity.get("error_reason") or "Payment failed").strip()
+                if intent_row:
+                    conn.execute(
+                        "UPDATE payments SET status = 'FAILED', reconciliation_status = 'FAILED', failure_reason = ?, method = ?, updated_at = ? WHERE id = ?",
+                        (err_reason, method, now, intent_row["id"]),
+                    )
+                    self._log_sub_event(conn, target_user["id"], target_user["email"], "PAYMENT_FAILED", "FAILED", f"link={matched_plan['payment_link_id']} reason={err_reason}", now)
+                    conn.commit()
+                return True, {"handled": "payment.failed", "status": "FAILED", "tier": "FREE"}
 
             if event_type in ("payment_link.cancelled", "payment_link.expired"):
                 new_status = "CANCELLED" if event_type == "payment_link.cancelled" else "EXPIRED"
                 if intent_row:
                     conn.execute(
-                        "UPDATE payments SET status = ?, method = ?, updated_at = ? WHERE id = ?",
-                        (new_status, method, now, intent_row["id"]),
+                        "UPDATE payments SET status = ?, reconciliation_status = ?, method = ?, updated_at = ? WHERE id = ?",
+                        (new_status, new_status, method, now, intent_row["id"]),
                     )
                 else:
                     conn.execute(
                         """
                         INSERT INTO payments(
                             order_id, payment_id, user_id, email, plan_id, amount_paise, currency,
-                            method, status, receipt_id, payment_link_id, gateway, created_at, updated_at
+                            method, status, receipt_id, payment_link_id, gateway, reconciliation_status, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'razorpay', ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'razorpay', ?, ?, ?)
                         """,
                         (
                             f"pl_{secrets.token_hex(6)}",
@@ -1091,12 +1234,13 @@ class SubscriptionPaymentService:
                             target_user["id"],
                             target_user["email"],
                             matched_plan["plan_id"],
-                            int(amt_raw),
+                            int(amt_raw or matched_plan["amount_paise"]),
                             cur_raw,
                             method,
                             new_status,
                             ref_id,
                             matched_plan["payment_link_id"],
+                            new_status,
                             now,
                             now,
                         ),
@@ -1104,6 +1248,15 @@ class SubscriptionPaymentService:
                 self._log_sub_event(conn, target_user["id"], target_user["email"], event_type.upper(), new_status, f"link={matched_plan['payment_link_id']}", now)
                 conn.commit()
                 return True, {"handled": event_type, "status": new_status, "tier": "FREE"}
+
+            # Delayed webhook safety: if intent was locally marked EXPIRED, allow only if payment completed before expiry
+            if intent_row and intent_row["status"] == "EXPIRED":
+                link_exp = float(intent_row["link_expires_at"] or 0.0)
+                pay_created = pay_entity.get("created_at")
+                if link_exp > 0 and pay_created is not None and float(pay_created) > link_exp + 60:
+                    return False, {"error": "Payment completed after Payment Link expiry; rejected."}
+                if link_exp > 0 and pay_created is None and now > link_exp + 300:
+                    return False, {"error": "Expired payment intent cannot be activated."}
 
             if matched_plan.get("is_trial"):
                 prior_trial = conn.execute(
@@ -1204,6 +1357,7 @@ class SubscriptionPaymentService:
             "payment_link.cancelled",
             "payment_link.expired",
             "payment.captured",
+            "payment.failed",
         ):
             return self._resolve_payment_link_webhook(payload, event_type, now)
         if event_type == "payment_link.partially_paid":
@@ -1248,13 +1402,20 @@ class SubscriptionPaymentService:
                         and 0 < int(refund_amt_raw) < int(pay["amount_paise"])
                     )
                     if is_partial:
-                        conn.execute("UPDATE payments SET status = 'PARTIALLY_REFUNDED', updated_at = ? WHERE id = ?", (now, pay["id"]))
+                        conn.execute(
+                            "UPDATE payments SET status = 'PARTIALLY_REFUNDED', refund_status = 'PARTIAL', refunded_amount_paise = ?, refunded_at = ?, updated_at = ? WHERE id = ?",
+                            (int(refund_amt_raw), now, now, pay["id"]),
+                        )
                         self._log_sub_event(
                             conn, pay["user_id"], pay["email"], "PARTIAL_REFUND", "ACTIVE", f"payment={payment_id} amount={refund_amt_raw}", now
                         )
                         conn.commit()
                         return True, {"handled": event_type, "partial_refund": True, "refund_amount_paise": int(refund_amt_raw)}
-                    conn.execute("UPDATE payments SET status = 'REFUNDED', updated_at = ? WHERE id = ?", (now, pay["id"]))
+                    full_ref_amt = int(refund_amt_raw) if refund_amt_raw is not None else int(pay["amount_paise"] or 0)
+                    conn.execute(
+                        "UPDATE payments SET status = 'REFUNDED', refund_status = 'REFUNDED', refunded_amount_paise = ?, refunded_at = ?, updated_at = ? WHERE id = ?",
+                        (full_ref_amt, now, now, pay["id"]),
+                    )
                     conn.execute(
                         "UPDATE subscriptions SET plan_id = 'free_standard', tier = 'FREE', status = 'EXPIRED', expires_at = 0 WHERE user_id = ?",
                         (pay["user_id"],),
@@ -1389,13 +1550,28 @@ class SubscriptionPaymentService:
                     (sub_state["email"],),
                 ).fetchone()
             pay_dict = dict(pay) if pay else None
+            if (
+                pay_dict
+                and pay_dict.get("status") == "PENDING"
+                and float(pay_dict.get("link_expires_at") or 0.0) > 0.0
+                and now >= float(pay_dict["link_expires_at"])
+            ):
+                conn.execute(
+                    "UPDATE payments SET status = 'EXPIRED', reconciliation_status = 'EXPIRED', updated_at = ? WHERE id = ?",
+                    (now, pay_dict["id"]),
+                )
+                conn.commit()
+                pay_dict["status"] = "EXPIRED"
+                pay_dict["reconciliation_status"] = "EXPIRED"
         plan_meta = RAZORPAY_PAYMENT_LINK_CATALOG.get(
             (pay_dict or {}).get("plan_id") or sub_state.get("plan_id", ""),
             {},
         )
+        link_exp = float((pay_dict or {}).get("link_expires_at") or 0.0)
         return True, {
             "email": sub_state["email"],
             "payment_status": (pay_dict or {}).get("status", "NONE"),
+            "payment_intent_id": (pay_dict or {}).get("order_id", ""),
             "order_id": (pay_dict or {}).get("order_id", ""),
             "reference_id": (pay_dict or {}).get("receipt_id", ""),
             "payment_id": (pay_dict or {}).get("payment_id", ""),
@@ -1406,7 +1582,10 @@ class SubscriptionPaymentService:
             "currency": (pay_dict or {}).get("currency", "INR"),
             "duration_days": int(plan_meta.get("duration_days") or 0),
             "webhook_status": (pay_dict or {}).get("webhook_status", "PENDING"),
+            "reconciliation_status": (pay_dict or {}).get("reconciliation_status", "PENDING"),
             "verified_at": float((pay_dict or {}).get("verified_at") or 0.0),
+            "link_expires_at": link_exp,
+            "is_expired": (pay_dict or {}).get("status") == "EXPIRED",
             "subscription_status": sub_state["status"],
             "tier": sub_state["tier"],
             "activated_at": sub_state.get("activated_at", 0.0),
@@ -1449,7 +1628,34 @@ class SubscriptionPaymentService:
                     conn.commit()
             return self.get_user_payment_status(session_token, order_id=cur_state["order_id"], now_ts=now)
 
-        # 2. If still PENDING and Razorpay API credentials are configured + payment_id is known, query Razorpay server-side
+        # 2. If PENDING or EXPIRED with a dynamic Razorpay Payment Link ID, query Razorpay server-side
+        plink_id = str(cur_state.get("payment_link_id") or "").strip()
+        if cur_state["payment_status"] in ("PENDING", "EXPIRED") and plink_id.startswith("plink_") and self.razorpay.is_configured():
+            ok_pl, rzp_pl = self.razorpay.fetch_payment_link(plink_id)
+            if ok_pl:
+                rzp_pl_status = str(rzp_pl.get("status", "")).lower()
+                if rzp_pl_status == "paid":
+                    pl_payments = rzp_pl.get("payments") or []
+                    first_pay = pl_payments[0] if pl_payments and isinstance(pl_payments[0], dict) else {}
+                    found_pay_id = str(first_pay.get("payment_id") or rzp_pl.get("payment_id") or payment_id or cur_state.get("payment_id") or "").strip()
+                    self._activate_paid_order(
+                        order_id=cur_state["order_id"],
+                        payment_id=found_pay_id,
+                        expected_email=cur_state.get("email"),
+                        now=now,
+                        expected_amount_paise=int(rzp_pl.get("amount_paid") or rzp_pl.get("amount") or 0),
+                        expected_currency=str(rzp_pl.get("currency") or "INR"),
+                    )
+                elif rzp_pl_status in ("expired", "cancelled"):
+                    new_st = rzp_pl_status.upper()
+                    with self.db._lock, self.db._connect() as conn:
+                        conn.execute(
+                            "UPDATE payments SET status = ?, reconciliation_status = ?, updated_at = ? WHERE order_id = ?",
+                            (new_st, new_st, now, cur_state["order_id"]),
+                        )
+                        conn.commit()
+
+        # 3. If still PENDING and Razorpay API credentials are configured + payment_id is known, query Razorpay server-side
         target_pay_id = (payment_id or cur_state.get("payment_id") or "").strip()
         if cur_state["payment_status"] == "PENDING" and target_pay_id and self.razorpay.is_configured():
             auth_b64 = base64.b64encode(f"{self.razorpay.key_id}:{self.razorpay.key_secret}".encode("utf-8")).decode("ascii")
@@ -1547,12 +1753,33 @@ class SubscriptionPaymentService:
             return [dict(r) for r in rows]
 
     def admin_list_payments(self, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+        clean = (status_filter or "").strip().upper()
         with self.db._lock, self.db._connect() as conn:
-            if status_filter:
-                rows = conn.execute("SELECT * FROM payments WHERE status = ? ORDER BY id DESC", (status_filter.upper(),)).fetchall()
+            if clean == "VERIFIED":
+                rows = conn.execute(
+                    "SELECT * FROM payments WHERE status = 'PAID' OR reconciliation_status = 'VERIFIED' ORDER BY id DESC"
+                ).fetchall()
+            elif clean == "FAILED":
+                rows = conn.execute(
+                    "SELECT * FROM payments WHERE status IN ('FAILED', 'CANCELLED') ORDER BY id DESC"
+                ).fetchall()
+            elif clean == "REFUNDED":
+                rows = conn.execute(
+                    "SELECT * FROM payments WHERE status IN ('REFUNDED', 'PARTIALLY_REFUNDED') ORDER BY id DESC"
+                ).fetchall()
+            elif clean in ("PENDING", "EXPIRED", "PAID", "CANCELLED"):
+                rows = conn.execute("SELECT * FROM payments WHERE status = ? ORDER BY id DESC", (clean,)).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM payments ORDER BY id DESC").fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["payment_intent_id"] = d.get("order_id", "")
+                d["verification_status"] = d.get("webhook_status", "PENDING")
+                d.setdefault("refund_status", "NONE")
+                d.setdefault("link_expires_at", 0.0)
+                out.append(d)
+            return out
 
     def admin_list_subscription_events(self, limit: int = 100) -> List[Dict[str, Any]]:
         with self.db._lock, self.db._connect() as conn:

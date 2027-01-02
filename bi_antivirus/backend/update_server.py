@@ -895,7 +895,10 @@ class CentralUpdateHTTPSServer:
                         self._send_json(200, {"users": backend_ref.subscriptions.admin_list_users()})
                     elif path == "/api/v1/admin/payments":
                         backend_ref._require_admin(self._bearer_token())
-                        self._send_json(200, {"payments": backend_ref.subscriptions.admin_list_payments()})
+                        from urllib.parse import parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        st_filter = qs.get("status", [None])[0]
+                        self._send_json(200, {"payments": backend_ref.subscriptions.admin_list_payments(status_filter=st_filter)})
                     elif path == "/api/v1/admin/subscription-events":
                         backend_ref._require_admin(self._bearer_token())
                         self._send_json(200, {"events": backend_ref.subscriptions.admin_list_subscription_events()})
@@ -1081,6 +1084,8 @@ class CentralUpdateHTTPSServer:
                         ok, res = backend_ref.subscriptions.create_payment_link_intent(
                             session_token=self._bearer_token(),
                             plan_id=data.get("plan_id", ""),
+                            force_new=bool(data.get("force_new", False)),
+                            idempotency_key=str(data.get("idempotency_key", "")),
                         )
                         code = 200 if ok else (401 if "authentication" in res.get("error", "").lower() else 400)
                         self._send_json(code, res)

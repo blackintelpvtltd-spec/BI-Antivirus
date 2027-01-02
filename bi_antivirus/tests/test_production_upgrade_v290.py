@@ -1,9 +1,12 @@
 import hashlib
 import hmac
 import json
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from bi_antivirus.backend.account_service import AccountDatabase, AccountService, MockEmailAdapter
 from bi_antivirus.backend.db_adapter import MIGRATION_MANIFEST, translate_sql_for_postgres
@@ -29,8 +32,41 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.webhook_secret = "whsec_test_secret_12345"
         self.rzp = RazorpayAdapter(key_id="rzp_test_1", key_secret="rzp_sec_1", webhook_secret=self.webhook_secret)
         self.subs = SubscriptionPaymentService(self.accounts, razorpay=self.rzp)
+        self._dyn_counter = 0
+        self._dyn_lock = threading.Lock()
+        self._env_patch = patch.dict(os.environ, {"BI_PAYMENTS_LIVE_ENABLED": "1"})
+        self._env_patch.start()
+        self._rzp_patch = patch.object(self.rzp, "create_payment_link", side_effect=self._fake_create_payment_link)
+        self._rzp_patch.start()
+
+    def _fake_create_payment_link(
+        self,
+        amount_paise: int,
+        currency: str,
+        description: str,
+        reference_id: str,
+        customer_email: str,
+        notes: dict,
+        expire_by=None,
+        customer_name: str = "",
+    ):
+        with self._dyn_lock:
+            self._dyn_counter += 1
+            idx = self._dyn_counter
+        plink_id = f"plink_dyn_{idx:04d}"
+        return True, {
+            "id": plink_id,
+            "short_url": f"https://rzp.io/i/dyn{idx:04d}",
+            "amount": amount_paise,
+            "currency": currency,
+            "reference_id": reference_id,
+            "expire_by": expire_by,
+            "status": "created",
+        }
 
     def tearDown(self):
+        self._rzp_patch.stop()
+        self._env_patch.stop()
         self.tmp.cleanup()
 
     def _register_and_login(self, email: str, password: str = "StrongPass#123", now: float = 1_700_000_000.0) -> str:
@@ -132,21 +168,43 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
     def test_all_four_payment_link_intents_and_catalog(self):
         now = 1_700_000_000.0
         tok = self._register_and_login("plans@example.com", now=now)
+        tok2 = self._register_and_login("otheruser@example.com", now=now + 1)
         expected = {
-            "trial_7d": ("https://rzp.io/rzp/aAOKXgPb", 100),
-            "premium_monthly": ("https://rzp.io/rzp/YLdek4E", 9900),
-            "premium_3_months": ("https://rzp.io/rzp/M3uHlvi", 24900),
-            "premium_6_months": ("https://rzp.io/rzp/hHD7XNK", 39900),
+            "trial_7d": (100, 7),
+            "premium_monthly": (9900, 30),
+            "premium_3_months": (24900, 90),
+            "premium_6_months": (39900, 180),
         }
+        retired_slugs = ("aAOKXgPb", "YLdek4E", "M3uHlvi", "hHD7XNK")
         catalog = {c["plan_id"]: c for c in self.subs.get_payment_link_catalog()}
         self.assertEqual(set(expected.keys()), set(catalog.keys()))
-        for pid, (exp_url, exp_paise) in expected.items():
-            self.assertEqual(exp_url, catalog[pid]["payment_link_url"])
+        seen_urls = set()
+        for pid, (exp_paise, exp_days) in expected.items():
+            self.assertNotIn("payment_link_url", catalog[pid])
+            self.assertTrue(catalog[pid]["dynamic_only"])
             self.assertEqual(exp_paise, catalog[pid]["amount_paise"])
+            self.assertEqual(exp_days, catalog[pid]["duration_days"])
             ok, intent = self.subs.create_payment_link_intent(tok, pid, now_ts=now + 10)
             self.assertTrue(ok, intent)
-            self.assertEqual(exp_url, intent["payment_link_url"])
+            self.assertTrue(intent["dynamic_link"])
+            self.assertTrue(intent["payment_link_url"].startswith("https://rzp.io/i/dyn"))
+            for slug in retired_slugs:
+                self.assertNotIn(slug, intent["payment_link_url"])
             self.assertEqual(exp_paise, intent["amount_paise"])
+            self.assertEqual(int(now + 10) + 900, int(intent["expires_at"]))
+            self.assertNotIn(intent["payment_link_url"], seen_urls)
+            seen_urls.add(intent["payment_link_url"])
+
+        # Two different Gmail accounts generate independent dynamic links
+        ok2, int2 = self.subs.create_payment_link_intent(tok2, "premium_monthly", now_ts=now + 20)
+        self.assertTrue(ok2, int2)
+        self.assertNotIn(int2["payment_link_url"], seen_urls)
+
+        # BI_PAYMENTS_LIVE_ENABLED=0 must block live dynamic link creation
+        with patch.dict(os.environ, {"BI_PAYMENTS_LIVE_ENABLED": "0"}):
+            ok_dis, res_dis = self.subs.create_payment_link_intent(tok, "premium_monthly", now_ts=now + 30)
+            self.assertFalse(ok_dis)
+            self.assertIn("disabled", res_dis["error"].lower())
 
     def test_payment_link_webhook_lifecycle_security_and_trial_abuse(self):
         now = 1_700_000_000.0
@@ -156,7 +214,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         # Pending intent never grants Premium
         ok_i, intent = self.subs.create_payment_link_intent(tok, "trial_7d", now_ts=now + 20)
         self.assertTrue(ok_i, intent)
-        self.assertEqual(intent["payment_link_url"], "https://rzp.io/rzp/aAOKXgPb")
+        self.assertTrue(intent["payment_link_url"].startswith("https://rzp.io/i/dyn"))
         self.assertEqual(intent["status"], "PENDING")
         self.assertEqual(self.accounts.get_user_entitlements(tok, "web_shield", now_ts=now + 25)[1]["allowed"], False)
 
@@ -170,7 +228,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
             "id": "evt_wrong_amt",
             "event": "payment_link.paid",
             "payload": {
-                "payment_link": {"entity": {"id": "aAOKXgPb", "reference_id": intent["reference_id"]}},
+                "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"]}},
                 "payment": {"entity": {"id": "pay_wrong1", "amount": 50, "currency": "INR", "method": "upi"}},
             },
         }
@@ -179,17 +237,31 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertFalse(ok_wa)
         self.assertIn("amount", res_wa["error"].lower())
 
-        # Wrong payment-link ID rejected
+        # Wrong currency rejected
+        wrong_cur_payload = {
+            "id": "evt_wrong_cur",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"]}},
+                "payment": {"entity": {"id": "pay_wrong_cur", "amount": 100, "currency": "USD", "method": "card"}},
+            },
+        }
+        wbc = json.dumps(wrong_cur_payload).encode("utf-8")
+        ok_wc, res_wc = self.subs.process_razorpay_webhook(wbc, _sign_webhook(wbc, self.webhook_secret), now_ts=now + 37)
+        self.assertFalse(ok_wc)
+        self.assertIn("currency", res_wc["error"].lower())
+
+        # Retired static payment-link ID rejected
         wrong_link_payload = {
             "id": "evt_wrong_link",
             "event": "payment_link.paid",
             "payload": {
-                "payment_link": {"entity": {"id": "UNKNOWN_LINK", "reference_id": intent["reference_id"]}},
+                "payment_link": {"entity": {"id": "aAOKXgPb", "reference_id": intent["reference_id"]}},
                 "payment": {"entity": {"id": "pay_wrong2", "amount": 100, "currency": "INR", "method": "upi"}},
             },
         }
         wb2 = json.dumps(wrong_link_payload).encode("utf-8")
-        ok_wl, res_wl = self.subs.process_razorpay_webhook(wb2, _sign_webhook(wb2, self.webhook_secret), now_ts=now + 40)
+        ok_wl, _ = self.subs.process_razorpay_webhook(wb2, _sign_webhook(wb2, self.webhook_secret), now_ts=now + 40)
         self.assertFalse(ok_wl)
 
         # Wrong-user association rejected
@@ -199,7 +271,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
             "payload": {
                 "payment_link": {
                     "entity": {
-                        "id": "aAOKXgPb",
+                        "id": intent["payment_link_id"],
                         "reference_id": intent["reference_id"],
                         "notes": {"email": "other@example.com"},
                     }
@@ -217,8 +289,8 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
             "id": "evt_trial_ok",
             "event": "payment_link.paid",
             "payload": {
-                "payment_link": {"entity": {"id": "aAOKXgPb", "reference_id": intent["reference_id"]}},
-                "payment": {"entity": {"id": "pay_trial_1", "amount": 100, "currency": "INR", "method": "upi"}},
+                "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"]}},
+                "payment": {"entity": {"id": "pay_trial_1", "amount": 100, "currency": "INR", "method": "upi", "status": "captured"}},
             },
         }
         wb_ok = json.dumps(valid_trial).encode("utf-8")
@@ -226,6 +298,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertTrue(ok_act, res_act)
         self.assertEqual(res_act["tier"], "PREMIUM")
         self.assertTrue(self.accounts.get_user_entitlements(tok, "web_shield", now_ts=now + 55)[1]["allowed"])
+        self.assertFalse(self.accounts.get_user_entitlements(other_tok, "web_shield", now_ts=now + 55)[1]["allowed"])
 
         # Duplicate webhook ignored idempotently
         ok_dup, res_dup = self.subs.process_razorpay_webhook(wb_ok, _sign_webhook(wb_ok, self.webhook_secret), now_ts=now + 60)
@@ -244,7 +317,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
             "id": "evt_renew_ok",
             "event": "payment_link.paid",
             "payload": {
-                "payment_link": {"entity": {"id": "YLdek4E", "reference_id": m_intent["reference_id"]}},
+                "payment_link": {"entity": {"id": m_intent["payment_link_id"], "reference_id": m_intent["reference_id"]}},
                 "payment": {"entity": {"id": "pay_month_1", "amount": 9900, "currency": "INR", "method": "card"}},
             },
         }
@@ -260,7 +333,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
             "id": "evt_cancel_1",
             "event": "payment_link.cancelled",
             "payload": {
-                "payment_link": {"entity": {"id": "M3uHlvi", "reference_id": c_intent["reference_id"]}},
+                "payment_link": {"entity": {"id": c_intent["payment_link_id"], "reference_id": c_intent["reference_id"]}},
                 "payment": {"entity": {"amount": 24900, "currency": "INR", "method": "upi"}},
             },
         }
@@ -289,14 +362,13 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
     def test_upi_no_email_webhook_reconciliation_and_exact_durations(self):
         now = 1_700_000_000.0
         tok = self._register_and_login("upiuser@gmail.com", now=now)
-        # 1. Exact 90-day duration for ₹249 3-month plan, even when Razorpay UPI webhook omits email & reference_id
         ok_i, intent = self.subs.create_payment_link_intent(tok, "premium_3_months", now_ts=now + 10)
         self.assertTrue(ok_i)
         upi_webhook = {
             "id": "evt_upi_no_email",
             "event": "payment_link.paid",
             "payload": {
-                "payment_link": {"entity": {"id": "M3uHlvi"}},
+                "payment_link": {"entity": {"id": intent["payment_link_id"]}},
                 "payment": {"entity": {"id": "pay_upi_noemail_1", "amount": 24900, "currency": "INR", "method": "upi"}},
             },
         }
@@ -305,7 +377,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertTrue(ok_w, res_w)
         self.assertAlmostEqual(res_w["expires_at"], now + 20 + 90 * 86400, delta=5.0)
 
-        # 2. Delayed activation repair via reconcile_user_payment (when DB payment is PAID but subscription row is FREE)
+        # Delayed activation repair via reconcile_user_payment
         with self.db._lock, self.db._connect() as conn:
             conn.execute("UPDATE subscriptions SET plan_id = 'free_standard', tier = 'FREE', status = 'FREE', expires_at = 0")
             conn.commit()
@@ -319,14 +391,14 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertEqual(rec["tier"], "PREMIUM")
         self.assertEqual(rec["subscription_status"], "ACTIVE")
 
-        # 3. 180-day renewal extends existing active subscription
+        # 180-day renewal extends existing active subscription
         ok_6, int6 = self.subs.create_payment_link_intent(tok, "premium_6_months", now_ts=now + 40)
         self.assertTrue(ok_6)
         w6 = json.dumps({
             "id": "evt_6m_ok",
             "event": "payment_link.paid",
             "payload": {
-                "payment_link": {"entity": {"id": "hHD7XNK", "reference_id": int6["reference_id"]}},
+                "payment_link": {"entity": {"id": int6["payment_link_id"], "reference_id": int6["reference_id"]}},
                 "payment": {"entity": {"id": "pay_6m_1", "amount": 39900, "currency": "INR", "method": "netbanking"}},
             },
         }).encode("utf-8")
@@ -344,7 +416,7 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
                 "id": f"evt_rep_{idx}",
                 "event": "payment_link.paid",
                 "payload": {
-                    "payment_link": {"entity": {"id": "plink_UIdLCR9EjgYfZC", "reference_id": intent["reference_id"]}},
+                    "payment_link": {"entity": {"id": intent["payment_link_id"], "reference_id": intent["reference_id"]}},
                     "payment": {"entity": {"id": f"pay_rep_{idx}", "amount": 9900, "currency": "INR", "method": "upi"}},
                 },
             }
@@ -360,6 +432,65 @@ class ProductionUpgradeBackendTest(unittest.TestCase):
         self.assertTrue(ok_s)
         self.assertEqual(sub["tier"], "PREMIUM")
         self.assertGreater(sub["expires_at"], now + 89 * 86400)
+
+    def test_expiry_retry_delayed_webhook_refund_and_admin_filters(self):
+        now = 1_700_000_000.0
+        tok = self._register_and_login("expiry@gmail.com", now=now)
+
+        # 1. Link expires after 15 minutes (900s) and never activates Premium
+        ok_e, int_exp = self.subs.create_payment_link_intent(tok, "premium_monthly", now_ts=now + 10)
+        self.assertTrue(ok_e)
+        ok_st, st_exp = self.subs.get_user_payment_status(tok, reference_id=int_exp["reference_id"], now_ts=now + 915)
+        self.assertTrue(ok_st)
+        self.assertEqual(st_exp["payment_status"], "EXPIRED")
+        self.assertTrue(st_exp["is_expired"])
+        self.assertEqual(st_exp["tier"], "FREE")
+
+        # 2. Retry ("Pay Again") creates a fresh link and new intent
+        ok_r, int_retry = self.subs.create_payment_link_intent(tok, "premium_monthly", force_new=True, now_ts=now + 920)
+        self.assertTrue(ok_r)
+        self.assertNotEqual(int_retry["payment_link_id"], int_exp["payment_link_id"])
+        self.assertNotEqual(int_retry["reference_id"], int_exp["reference_id"])
+
+        # 3. Delayed webhook: if payment completed BEFORE expiry (created_at <= link_expires_at), it still activates
+        ok_d, int_del = self.subs.create_payment_link_intent(tok, "premium_monthly", force_new=True, now_ts=now + 1000)
+        self.assertTrue(ok_d)
+        self.subs.get_user_payment_status(tok, reference_id=int_del["reference_id"], now_ts=now + 1905)
+        delayed_wh = json.dumps({
+            "id": "evt_delayed_ok",
+            "event": "payment_link.paid",
+            "payload": {
+                "payment_link": {"entity": {"id": int_del["payment_link_id"], "reference_id": int_del["reference_id"]}},
+                "payment": {
+                    "entity": {
+                        "id": "pay_delayed_1",
+                        "amount": 9900,
+                        "currency": "INR",
+                        "method": "upi",
+                        "created_at": int(now + 1500),
+                    }
+                },
+            },
+        }).encode("utf-8")
+        ok_dw, res_dw = self.subs.process_razorpay_webhook(delayed_wh, _sign_webhook(delayed_wh, self.webhook_secret), now_ts=now + 1910)
+        self.assertTrue(ok_dw, res_dw)
+        self.assertEqual(res_dw["tier"], "PREMIUM")
+
+        # 4. Refund downgrades user to FREE/EXPIRED
+        refund_wh = json.dumps({
+            "id": "evt_refund_full",
+            "event": "refund.processed",
+            "payload": {"payment": {"entity": {"id": "pay_delayed_1", "amount": 9900, "amount_refunded": 9900}}},
+        }).encode("utf-8")
+        ok_ref, res_ref = self.subs.process_razorpay_webhook(refund_wh, _sign_webhook(refund_wh, self.webhook_secret), now_ts=now + 1950)
+        self.assertTrue(ok_ref, res_ref)
+        self.assertEqual(res_ref["status"], "EXPIRED")
+        self.assertFalse(self.accounts.get_user_entitlements(tok, "web_shield", now_ts=now + 1955)[1]["allowed"])
+
+        # 5. Admin payment filters
+        self.assertGreaterEqual(len(self.subs.admin_list_payments("EXPIRED")), 1)
+        self.assertGreaterEqual(len(self.subs.admin_list_payments("REFUNDED")), 1)
+        self.assertEqual(len(self.subs.admin_list_payments("PENDING")), 0)
 
     def test_support_tickets_isolation_and_admin_auth(self):
         now = 1_700_000_000.0

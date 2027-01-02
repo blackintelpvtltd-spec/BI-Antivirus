@@ -98,13 +98,17 @@ data class PaymentLinkPlan(
 data class PaymentLinkIntentResult(
     val success: Boolean,
     val planId: String = "",
+    val paymentIntentId: String = "",
+    val paymentLinkId: String = "",
     val paymentLinkUrl: String = "",
     val referenceId: String = "",
+    val linkExpiresAt: Double = 0.0,
     val message: String = ""
 )
 
 data class PaymentStatusResult(
     val success: Boolean,
+    val email: String = "",
     val paymentStatus: String = "NONE",
     val orderId: String = "",
     val referenceId: String = "",
@@ -118,6 +122,8 @@ data class PaymentStatusResult(
     val tier: String = "FREE",
     val activatedAt: Double = 0.0,
     val expiresAt: Double = 0.0,
+    val linkExpiresAt: Double = 0.0,
+    val isExpired: Boolean = false,
     val message: String = ""
 )
 
@@ -219,23 +225,30 @@ class AccountManager(
         private const val KEY_PENDING_PAYMENT_REF = "acc_pending_payment_ref"
         private const val KEY_PENDING_PAYMENT_PLAN = "acc_pending_payment_plan"
 
-        val CANONICAL_PAYMENT_LINKS: Map<String, String> = mapOf(
-            "trial_7d" to "https://rzp.io/rzp/aAOKXgPb",
-            "premium_monthly" to "https://rzp.io/rzp/YLdek4E",
-            "premium_3_months" to "https://rzp.io/rzp/M3uHlvi",
-            "premium_6_months" to "https://rzp.io/rzp/hHD7XNK"
+        val VALID_PLAN_IDS: Set<String> = setOf(
+            "trial_7d",
+            "premium_monthly",
+            "premium_3_months",
+            "premium_6_months"
+        )
+        private val RETIRED_STATIC_SLUGS: Set<String> = setOf(
+            "aAOKXgPb",
+            "YLdek4E",
+            "M3uHlvi",
+            "hHD7XNK"
         )
 
-        fun resolveExpectedPaymentLinkUrl(planId: String): String? =
-            CANONICAL_PAYMENT_LINKS[planId.trim()]
+        fun isSupportedPlanId(planId: String): Boolean =
+            VALID_PLAN_IDS.contains(planId.trim())
 
         fun validatePaymentLinkResponse(
             planId: String,
             returnedUrl: String,
-            allowDynamicRazorpayLink: Boolean = false
+            allowDynamicRazorpayLink: Boolean = true
         ): Pair<Boolean, String> {
-            val expected = resolveExpectedPaymentLinkUrl(planId)
-                ?: return false to "Unknown subscription plan ($planId)."
+            if (!isSupportedPlanId(planId)) {
+                return false to "Unknown subscription plan ($planId)."
+            }
             val clean = returnedUrl.trim()
             if (clean.isBlank()) {
                 return false to "Payment link URL was empty. Please try again."
@@ -244,8 +257,11 @@ class AccountManager(
             if (!isRazorpayUrl) {
                 return false to "Invalid payment link URL returned by server."
             }
-            if (!allowDynamicRazorpayLink && clean != expected) {
-                return false to "Payment link mismatch for $planId. Blocked for your safety."
+            if (RETIRED_STATIC_SLUGS.any { clean.contains(it) }) {
+                return false to "Retired static payment link rejected; dynamic Razorpay link required."
+            }
+            if (!allowDynamicRazorpayLink) {
+                return false to "Dynamic Razorpay payment link required."
             }
             return true to clean
         }
@@ -968,9 +984,8 @@ class AccountManager(
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val pid = obj.optString("plan_id", "").trim()
+            if (!isSupportedPlanId(pid)) continue
             val url = obj.optString("payment_link_url", "").trim()
-            val (valid, _) = validatePaymentLinkResponse(pid, url)
-            if (!valid) continue
             out.add(
                 PaymentLinkPlan(
                     planId = pid,
@@ -987,9 +1002,13 @@ class AccountManager(
         return out.isNotEmpty() to out
     }
 
-    fun createPaymentLinkIntent(planId: String): PaymentLinkIntentResult {
+    fun createPaymentLinkIntent(
+        planId: String,
+        forceNew: Boolean = false,
+        idempotencyKey: String = ""
+    ): PaymentLinkIntentResult {
         val cleanPlanId = planId.trim()
-        if (resolveExpectedPaymentLinkUrl(cleanPlanId) == null) {
+        if (!isSupportedPlanId(cleanPlanId)) {
             return PaymentLinkIntentResult(false, message = "Unknown subscription plan selected.")
         }
         val tok = getStr(KEY_REMOTE_SESSION_TOKEN)
@@ -997,6 +1016,8 @@ class AccountManager(
             return PaymentLinkIntentResult(false, message = "Sign in to your BI Antivirus account before starting payment.")
         }
         val body = JSONObject().put("plan_id", cleanPlanId)
+        if (forceNew) body.put("force_new", true)
+        if (idempotencyKey.isNotBlank()) body.put("idempotency_key", idempotencyKey.trim())
         var (code, json) = httpJsonRequest("POST", "/api/v1/payments/link/intent", body, bearerToken = tok, timeoutMs = 18000)
         if (code == -1) {
             val retry = httpJsonRequest("POST", "/api/v1/payments/link/intent", body, bearerToken = tok, timeoutMs = 18000)
@@ -1014,7 +1035,7 @@ class AccountManager(
             return PaymentLinkIntentResult(false, message = "Server returned mismatched plan ($returnedPlanId). Checkout aborted.")
         }
         val rawUrl = json.optString("payment_link_url", "").trim()
-        val isDynamic = json.optBoolean("dynamic_link", false)
+        val isDynamic = json.optBoolean("dynamic_link", true)
         val (validUrl, urlOrErr) = validatePaymentLinkResponse(cleanPlanId, rawUrl, allowDynamicRazorpayLink = isDynamic)
         if (!validUrl) {
             return PaymentLinkIntentResult(false, message = urlOrErr)
@@ -1023,9 +1044,12 @@ class AccountManager(
         return PaymentLinkIntentResult(
             success = true,
             planId = cleanPlanId,
+            paymentIntentId = json.optString("payment_intent_id", json.optString("order_id", "")),
+            paymentLinkId = json.optString("payment_link_id", ""),
             paymentLinkUrl = urlOrErr,
             referenceId = json.optString("reference_id", ""),
-            message = json.optString("message", "Payment link ready. Premium activates after server webhook verification.")
+            linkExpiresAt = json.optDouble("expires_at", 0.0),
+            message = json.optString("message", "Dynamic payment link ready. Expires in 15 minutes.")
         )
     }
 
@@ -1053,6 +1077,7 @@ class AccountManager(
         }
         return PaymentStatusResult(
             success = true,
+            email = json.optString("email", ""),
             paymentStatus = payStatus,
             orderId = json.optString("order_id", ""),
             referenceId = json.optString("reference_id", ""),
@@ -1066,6 +1091,8 @@ class AccountManager(
             tier = tier,
             activatedAt = json.optDouble("activated_at", 0.0),
             expiresAt = json.optDouble("expires_at", 0.0),
+            linkExpiresAt = json.optDouble("link_expires_at", 0.0),
+            isExpired = payStatus == "EXPIRED" || json.optBoolean("is_expired", false),
             message = if (isActivePrem) "Premium Active" else "Payment status: $payStatus"
         )
     }
